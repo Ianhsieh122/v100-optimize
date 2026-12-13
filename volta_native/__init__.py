@@ -36,6 +36,15 @@ def _ensure_loaded() -> None:
             from .patch_comfy_kitchen import install_comfy_kitchen_patches
 
             install_comfy_kitchen_patches()
+        cmm_mod = sys.modules.get("comfy.model_management")
+        if (
+            cmm_mod is not None
+            and hasattr(cmm_mod, "should_use_bf16")
+            and hasattr(cmm_mod, "supports_fp8_compute")
+        ):
+            from .patch_comfy_model_management import install_comfy_model_management_patches
+
+            install_comfy_model_management_patches(cmm_mod)
         _LOADED_C = True
         disabled = os.environ.get("VOLTA_NATIVE_DISABLE", "0") == "1"
         _ENABLED = not disabled
