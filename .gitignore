@@ -1,0 +1,13 @@
+_references/
+build/
+dist/
+*.egg-info/
+*.pyd
+*.so
+*.dll
+*.exp
+*.lib
+*.obj
+__pycache__/
+.pytest_cache/
+.venv/

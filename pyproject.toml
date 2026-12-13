@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel", "torch"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "volta-native"
+version = "0.1.0"
+description = "Zero-Edit Virtual BF16, FP8, NVFP4 & FlashAttention Compute Runtime for NVIDIA Tesla V100 (sm_70)"
+readme = "docs/audit.md"
+requires-python = ">=3.10"
+license = {text = "Apache-2.0"}
+dependencies = [
+    "torch>=2.6.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-v"
