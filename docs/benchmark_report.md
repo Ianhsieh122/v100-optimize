@@ -147,3 +147,93 @@
 
 > [!NOTE]
 > **3-Iteration Optimization Cap Note:** After 3 optimization iterations (`Bc=32` + separate `K`/`V` SMEM + fused `dt` `P@V` accumulation for BF16 `D=128`), `FP16` achieves **`5.66×–16.00×`** (`34.7–42.0 TF`) and `BF16` achieves **`3.42×–8.11×`** at `S=8192–16384` and **`6.53×`** (`causal=True`) at `S=4096`, while `BF16 causal=False` at `S=4096` reaches **`2.82×`** (`7.11 ms` vs `20.06 ms`, due to per-tile `E_max` reduction barriers and `bf16x2_to_shifted_fp16x2` ALU conversion). Peak VRAM is reduced by **`87.7%–99.3%`** across all configurations (and `1×16×16384×128` runs in `265.1 MB` where PyTorch `MATH` OOMs on 16 GB V100).
+
+
+---
+
+## Phase 5A: Zero-Edit Integration, `comfy-kitchen` DiT E2E, Mixed-GPU Safety & Training/QLoRA
+
+### 1. Zero-Edit `.pth` Hook & Mixed-GPU Safety (`tests/test_05`, `tests/test_07`)
+- **`.pth` Startup Overhead (`torch` not imported):** `0.00 ms` direct `_pth_hook` import (`< 5 ms` target, `torch` and `volta_native._C` stay unloaded).
+- **Environment Flags:** `VOLTA_NATIVE_DISABLE=1`, `VOLTA_NATIVE_STRICT=1`, and `VOLTA_NATIVE_LOG=1` verified in fresh subprocesses that never import `volta_native`.
+- **Import Order Independence:** Both `import torch; import comfy_kitchen` and `import comfy_kitchen; import torch` activate `volta_sm70` cleanly.
+- **Mixed-GPU Isolation (`cuda:2` RTX 3070 `sm_86`):** Interleaved `cuda:0` + `cuda:2` streams and standalone `cuda:2` BF16/FP8/NVFP4/SDPA calls pass straight through to stock PyTorch/CUDA with **0** `volta-native` compute calls leaked from `cuda:2` and truthful `get_device_capability()` (`(7, 0)` on `cuda:0`, `(8, 6)` on `cuda:2`).
+
+### 2. 4-Block Diffusion Transformer (`DiT`) E2E via `comfy-kitchen` (`tests/test_06`, `B=1, Seq=4096, D=3072, H=24, SwiGLU=8192`)
+
+| Layout | `volta_sm70` Active | Eager Fallbacks | Cos Sim vs FP32 | `volta-native` Latency | Stock `ck_eager` + `MATH` Latency | Speedup | `volta-native` Peak VRAM | Stock Peak VRAM | VRAM Saved |
+| --- | :---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `TensorCoreFP8Layout` | `True` | `0` | `1.00000` | **`87.99 ms`** | `499.55 ms` | **`5.68×`** | **`1416.3 MB`** | `4736.4 MB` | **`70.1%`** |
+| `TensorCoreNVFP4Layout` | `True` | `0` | `1.00000` | **`110.95 ms`** | `563.08 ms` | **`5.08×`** | **`1228.8 MB`** | `4548.9 MB` | **`73.0%`** |
+
+### 3. Training & QLoRA Fine-Tuning Gate (`tests/test_08`, NO `GradScaler`)
+- **6-Layer Virtual BF16 Full Training (`D=1024, Seq=512`, 50 AdamW steps, no `GradScaler`):**
+  - FP32 baseline: `0.10258 -> 0.03303` | Virtual BF16: `0.10254 -> 0.03320` (**`0.52%`** relative difference, `<= 2%` target; 0 NaNs/Infs; monotonic 5-step window drop).
+- **QLoRA Fine-Tuning (`VoltaLoRALinear`, frozen FP8/NVFP4 base + trainable Virtual-BF16 LoRA `rank=16`, FLUX/DiT scale `B=8, Seq=512, D=3072, mlp=12288`, 50 AdamW steps, no `GradScaler`):**
+
+| Quant Mode | Base Weight VRAM Ratio | Loss Convergence (50 steps) | `volta-native` Step Time | Stock V100 Fallback Step Time | Speedup vs Stock |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `fp8` (`E4M3FN`) | **`0.500×`** | `0.03149 -> 0.01031` | **`105.53 ms`** | `388.59 ms` | **`3.68×`** |
+| `nvfp4` (`E2M1`) | **`0.281×`** | `0.03149 -> 0.01038` | **`116.98 ms`** | `390.86 ms` | **`3.34×`** |
+
+> [!NOTE]
+> Rank-16 LoRA adapter `mm` calls (`16 × 4096 × 3072` / `4096 × 16 × 3072`) currently route through the general Virtual BF16 GEMM path; adding a dedicated skinny-`M`/`N` (`<= 32`) Virtual BF16 kernel in a future optimization pass would further accelerate small-batch QLoRA steps.
+
+---
+
+## Suite E: Unified GEMM Roofline (`benchmarks/bench_gemm_roofline.py`, `cuda:0` V100-SXM2-16GB)
+
+### Square Reference Shape
+| Shape (`M×N×K`) | Stock FP16 TC | Stock BF16 (SIMT) | `volta-native` BF16 | `volta-native` FP8 | `volta-native` NVFP4 | BF16 Speedup | FP8 % FP16 | Peak VRAM (BF16 / FP8 / NVFP4 MB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `4096×4096×4096` | 1.620 ms (84.8 TF) | 11.982 ms (11.5 TF) | **2.006 ms (68.5 TF)** | **1.503 ms (91.4 TF)** | **2.328 ms (59.0 TF)** | **5.97×** | 107.8% | 104.2 / 72.1 / 58.1 |
+
+### Diffusion Shapes (FLUX / Wan / DiT)
+| Shape (`M×N×K`) | Stock FP16 TC | Stock BF16 (SIMT) | `volta-native` BF16 | `volta-native` FP8 | `volta-native` NVFP4 | BF16 Speedup | FP8 % FP16 | Peak VRAM (BF16 / FP8 / NVFP4 MB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `1024×3072×3072` | 0.274 ms (70.4 TF) | 1.926 ms (10.0 TF) | **0.455 ms (42.5 TF)** | **0.334 ms (57.9 TF)** | **0.501 ms (38.6 TF)** | **4.24×** | 82.2% | 38.2 / 38.1 / 20.9 |
+| `1024×12288×3072` | 0.847 ms (91.3 TF) | 7.456 ms (10.4 TF) | **1.166 ms (66.3 TF)** | **0.829 ms (93.2 TF)** | **1.345 ms (57.5 TF)** | **6.39×** | 102.1% | 110.3 / 119.1 / 54.1 |
+| `1024×3072×12288` | 0.872 ms (88.6 TF) | 8.365 ms (9.2 TF) | **1.675 ms (46.1 TF)** | **1.202 ms (64.3 TF)** | **1.874 ms (41.3 TF)** | **4.99×** | 72.6% | 110.2 / 128.1 / 41.1 |
+| `1024×5120×13824` | 1.530 ms (94.8 TF) | 12.978 ms (11.2 TF) | **2.122 ms (68.3 TF)** | **1.419 ms (102.1 TF)** | **2.940 ms (49.3 TF)** | **6.12×** | 107.8% | 182.2 / 226.1 / 64.6 |
+| `4096×3072×3072` | 0.853 ms (90.6 TF) | 7.635 ms (10.1 TF) | **1.111 ms (69.6 TF)** | **0.858 ms (90.1 TF)** | **1.396 ms (55.4 TF)** | **6.87×** | 99.4% | 74.2 / 53.1 / 43.9 |
+| `4096×12288×3072` | 3.664 ms (84.4 TF) | 28.540 ms (10.8 TF) | **4.529 ms (68.3 TF)** | **3.453 ms (89.6 TF)** | **5.481 ms (56.4 TF)** | **6.30×** | 106.1% | 200.3 / 152.1 / 131.1 |
+| `4096×3072×12288` | 3.669 ms (84.3 TF) | 28.811 ms (10.7 TF) | **4.491 ms (68.9 TF)** | **3.250 ms (95.1 TF)** | **5.058 ms (61.1 TF)** | **6.41×** | 112.9% | 200.2 / 164.1 / 79.4 |
+| `4096×5120×13824` | 6.638 ms (87.4 TF) | 51.836 ms (11.2 TF) | **8.435 ms (68.7 TF)** | **5.904 ms (98.2 TF)** | **9.639 ms (60.2 TF)** | **6.15×** | 112.4% | 292.2 / 265.6 / 116.5 |
+| `16384×3072×3072` | 3.695 ms (83.7 TF) | 28.041 ms (11.0 TF) | **4.538 ms (68.1 TF)** | **3.464 ms (89.3 TF)** | **5.254 ms (58.9 TF)** | **6.18×** | 106.7% | 218.3 / 161.1 / 136.2 |
+| `16384×12288×3072` | 14.585 ms (84.8 TF) | 110.045 ms (11.2 TF) | **17.703 ms (69.9 TF)** | **13.518 ms (91.5 TF)** | **20.310 ms (60.9 TF)** | **6.22×** | 107.9% | 560.5 / 476.1 / 439.4 |
+| `16384×3072×12288` | 14.107 ms (87.7 TF) | 108.249 ms (11.4 TF) | **24.774 ms (49.9 TF)** | **13.100 ms (94.4 TF)** | **20.323 ms (60.9 TF)** | **4.37×** | 107.7% | 560.3 / 584.1 / 232.4 |
+| `16384×5120×13824` | 26.935 ms (86.1 TF) | 204.187 ms (11.4 TF) | **39.762 ms (58.3 TF)** | **23.807 ms (97.4 TF)** | **37.884 ms (61.2 TF)** | **5.14×** | 113.1% | 736.4 / 656.1 / 327.6 |
+
+### LLM Prefill & Decode Shapes
+| Shape (`M×N×K`) | Stock FP16 TC | Stock BF16 (SIMT) | `volta-native` BF16 | `volta-native` FP8 | `volta-native` NVFP4 | BF16 Speedup | FP8 % FP16 | Peak VRAM (BF16 / FP8 / NVFP4 MB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `1×4096×4096` | 0.065 ms (0.5 TF) | 0.054 ms (0.6 TF) | **0.641 ms (0.1 TF)** | **0.387 ms (0.1 TF)** | **0.097 ms (0.3 TF)** | **0.08×** | 16.7% | 40.1 / 56.1 / 49.3 |
+| `1×14336×4096` | 0.174 ms (0.7 TF) | 0.153 ms (0.8 TF) | **1.241 ms (0.1 TF)** | **0.476 ms (0.2 TF)** | **0.196 ms (0.6 TF)** | **0.12×** | 36.6% | 152.2 / 208.1 / 72.1 |
+| `1×5120×17408` | 0.238 ms (0.8 TF) | 0.237 ms (0.8 TF) | **2.693 ms (0.1 TF)** | **1.678 ms (0.1 TF)** | **0.236 ms (0.8 TF)** | **0.09×** | 14.2% | 210.2 / 296.1 / 88.4 |
+| `8×4096×4096` | 0.070 ms (3.9 TF) | 0.613 ms (0.4 TF) | **0.640 ms (0.4 TF)** | **0.402 ms (0.7 TF)** | **0.097 ms (2.8 TF)** | **0.96×** | 17.3% | 72.2 / 88.2 / 49.3 |
+| `8×14336×4096` | 0.170 ms (5.5 TF) | 0.799 ms (1.2 TF) | **1.244 ms (0.8 TF)** | **0.480 ms (2.0 TF)** | **0.196 ms (4.8 TF)** | **0.64×** | 35.4% | 152.4 / 208.2 / 72.1 |
+| `8×5120×17408` | 0.311 ms (4.6 TF) | 2.606 ms (0.5 TF) | **2.710 ms (0.5 TF)** | **1.736 ms (0.8 TF)** | **0.236 ms (6.1 TF)** | **0.96×** | 17.9% | 210.5 / 296.3 / 88.4 |
+| `32×4096×4096` | 0.066 ms (16.4 TF) | 0.614 ms (1.7 TF) | **0.654 ms (1.6 TF)** | **0.414 ms (2.6 TF)** | **0.098 ms (10.9 TF)** | **0.94×** | 15.8% | 72.6 / 88.2 / 49.5 |
+| `32×14336×4096` | 0.182 ms (20.6 TF) | 0.800 ms (4.7 TF) | **1.276 ms (2.9 TF)** | **0.488 ms (7.7 TF)** | **0.225 ms (16.7 TF)** | **0.63×** | 37.3% | 153.2 / 208.2 / 72.6 |
+| `32×5120×17408` | 0.305 ms (18.7 TF) | 2.610 ms (2.2 TF) | **2.743 ms (2.1 TF)** | **1.781 ms (3.2 TF)** | **0.267 ms (21.3 TF)** | **0.95×** | 17.1% | 211.5 / 296.7 / 88.6 |
+| `512×4096×4096` | 0.225 ms (76.3 TF) | 1.845 ms (9.3 TF) | **0.383 ms (44.9 TF)** | **0.225 ms (76.3 TF)** | **0.458 ms (37.5 TF)** | **4.82×** | 100.0% | 80.2 / 90.1 / 54.3 |
+| `512×14336×4096` | 0.664 ms (90.6 TF) | 5.907 ms (10.2 TF) | **0.993 ms (60.5 TF)** | **0.662 ms (90.9 TF)** | **1.093 ms (55.0 TF)** | **5.95×** | 100.3% | 170.3 / 210.1 / 86.8 |
+| `512×5120×17408` | 0.961 ms (95.0 TF) | 9.002 ms (10.1 TF) | **1.439 ms (63.4 TF)** | **0.905 ms (100.8 TF)** | **1.837 ms (49.7 TF)** | **6.26×** | 106.1% | 233.2 / 304.6 / 97.7 |
+| `2048×4096×4096` | 0.865 ms (79.4 TF) | 6.443 ms (10.7 TF) | **1.137 ms (60.5 TF)** | **0.851 ms (80.8 TF)** | **1.310 ms (52.5 TF)** | **5.67×** | 101.7% | 104.2 / 96.1 / 69.6 |
+| `2048×14336×4096` | 2.731 ms (88.1 TF) | 21.927 ms (11.0 TF) | **3.540 ms (67.9 TF)** | **2.650 ms (90.8 TF)** | **4.071 ms (59.1 TF)** | **6.19×** | 103.1% | 224.3 / 216.1 / 132.1 |
+| `2048×5120×17408` | 4.170 ms (87.6 TF) | 32.406 ms (11.3 TF) | **5.380 ms (67.9 TF)** | **3.743 ms (97.5 TF)** | **6.853 ms (53.3 TF)** | **6.02×** | 111.4% | 298.2 / 330.1 / 127.1 |
+
+---
+
+## Unified Suite A–E Verification Checklist (Phase 5A Complete)
+
+| Suite | Scope | Status | Evidence |
+| --- | --- | --- | --- |
+| **Suite A** | Numerical Accuracy & Torture (`tests/test_01..04`) | **PASS** | `219 / 219 PASSED` (Virtual BF16, FP8, NVFP4, FlashAttention fwd+bwd) |
+| **Suite B** | Zero-Edit `.pth`, `comfy-kitchen` DiT E2E, Mixed-GPU (`tests/test_05..07`) | **PASS** | `12 / 12 PASSED` (`test_05`: 6/6, `test_06`: 2/2 at `5.68×`/`5.08×`, `test_07`: 4/4) |
+| **Suite C** | SASS Compiler Linter (`benchmarks/verify_sass.py`) & `ncu` | **PASS (SASS)** / Blocked (`ncu` perm) | `70 / 70 PASS` (`HMMA.884` in loop, `0 LDL`, `0 STL`, `0` loop `HFMA2/HMUL2/HADD2`); `ncu` returned `ERR_NVGPUCTRPERM` on host |
+| **Suite D** | Training & QLoRA Fine-Tuning (`tests/test_08`) | **PASS** | `3 / 3 PASSED` (6L BF16 `0.52%` vs FP32; FP8 QLoRA `0.500×` VRAM / `3.68×`; NVFP4 QLoRA `0.281×` VRAM / `3.34×`) |
+| **Suite E** | Unified Roofline & SDPA Benchmarks (`bench_gemm_roofline.py`, `bench_sdpa.py`) | **PASS** | Diffusion + LLM GEMM tables (up to `102.1 TF` FP8, `69.9 TF` BF16, `61.2 TF` NVFP4) + SDPA (`2.82×–16.00×`, `87.7%–99.3%` VRAM saved) |
+
+> [!NOTE]
+> **Phase 5B & Phase 6 Deferred:** Experimental Dual-Engine `HMMA.884 + IDP4A` NVFP4 (`nvfp4_dual_engine.cu`) and `cublasLt` proxy (`csrc/cublaslt_proxy/`) are intentionally not started yet per Phase 5A stop gate.

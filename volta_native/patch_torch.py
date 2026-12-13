@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import sys
 import torch
 import torch.nn.functional as F
 
@@ -66,6 +67,8 @@ def _volta_sdpa(
         )
 
     dev_q = query.device.index
+    if dev_q is None:
+        dev_q = torch.cuda.current_device()
     if (
         dev_q != key.device.index
         or dev_q != value.device.index
@@ -133,6 +136,11 @@ def _volta_sdpa(
         raise RuntimeError(
             "VOLTA_NATIVE_STRICT: F.scaled_dot_product_attention attempted fallback on sm_70"
         )
+    if volta_native.is_logging():
+        sys.stderr.write(
+            f"[volta_native] sdpa fallback on sm_70 (shape={tuple(q.shape)}, dtype={q.dtype}, "
+            f"has_mask={attn_mask is not None}, dropout_p={dropout_p}, enable_gqa={enable_gqa})\n"
+        )
     torch.ops.volta_native.record_sdpa_event(2)
     return _ORIG_SDPA(
         query, key, value,
@@ -158,6 +166,6 @@ def install_torch_patches() -> None:
     torch.cuda.is_bf16_supported = _volta_is_bf16_supported
 
     _ORIG_SDPA = F.scaled_dot_product_attention
-    F.scaled_dot_product_attention = _volta_sdpa
+    F.scaled_dot_product_attention = functools.wraps(_ORIG_SDPA)(_volta_sdpa)
 
     _PATCHED = True

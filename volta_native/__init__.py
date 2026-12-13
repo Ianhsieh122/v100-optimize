@@ -9,10 +9,12 @@ from typing import Dict
 _INIT_LOCK = threading.Lock()
 _LOADED_C = False
 _ENABLED = False
+_STRICT = False
+_LOG = False
 
 
 def _ensure_loaded() -> None:
-    global _LOADED_C, _ENABLED
+    global _LOADED_C, _ENABLED, _STRICT, _LOG
     if _LOADED_C:
         return
     with _INIT_LOCK:
@@ -24,16 +26,22 @@ def _ensure_loaded() -> None:
         from .patch_torch import install_torch_patches
 
         install_torch_patches()
-        if "comfy_kitchen" in sys.modules:
+        ck_mod = sys.modules.get("comfy_kitchen")
+        if (
+            ck_mod is not None
+            and hasattr(ck_mod, "registry")
+            and hasattr(ck_mod, "list_backends")
+            and hasattr(ck_mod, "scaled_mm_nvfp4")
+        ):
             from .patch_comfy_kitchen import install_comfy_kitchen_patches
 
             install_comfy_kitchen_patches()
         _LOADED_C = True
         disabled = os.environ.get("VOLTA_NATIVE_DISABLE", "0") == "1"
         _ENABLED = not disabled
-        strict = os.environ.get("VOLTA_NATIVE_STRICT", "0") == "1"
-        log = os.environ.get("VOLTA_NATIVE_LOG", "0") == "1"
-        torch.ops.volta_native.set_config(_ENABLED, strict, log)
+        _STRICT = os.environ.get("VOLTA_NATIVE_STRICT", "0") == "1"
+        _LOG = os.environ.get("VOLTA_NATIVE_LOG", "0") == "1"
+        torch.ops.volta_native.set_config(_ENABLED, _STRICT, _LOG)
 
 
 def enable() -> None:
@@ -42,10 +50,8 @@ def enable() -> None:
     _ensure_loaded()
     import torch
 
-    strict = os.environ.get("VOLTA_NATIVE_STRICT", "0") == "1"
-    log = os.environ.get("VOLTA_NATIVE_LOG", "0") == "1"
-    torch.ops.volta_native.set_config(True, strict, log)
     _ENABLED = True
+    torch.ops.volta_native.set_config(True, _STRICT, _LOG)
 
 
 def disable() -> None:
@@ -54,10 +60,8 @@ def disable() -> None:
     _ensure_loaded()
     import torch
 
-    strict = os.environ.get("VOLTA_NATIVE_STRICT", "0") == "1"
-    log = os.environ.get("VOLTA_NATIVE_LOG", "0") == "1"
-    torch.ops.volta_native.set_config(False, strict, log)
     _ENABLED = False
+    torch.ops.volta_native.set_config(False, _STRICT, _LOG)
 
 
 def is_enabled() -> bool:
@@ -66,11 +70,30 @@ def is_enabled() -> bool:
 
 def strict_mode(enabled: bool = True) -> None:
     """Toggle strict zero-fallback mode."""
+    global _STRICT
     _ensure_loaded()
     import torch
 
-    log = os.environ.get("VOLTA_NATIVE_LOG", "0") == "1"
-    torch.ops.volta_native.set_config(_ENABLED, bool(enabled), log)
+    _STRICT = bool(enabled)
+    torch.ops.volta_native.set_config(_ENABLED, _STRICT, _LOG)
+
+
+def is_strict() -> bool:
+    return _STRICT
+
+
+def set_logging(enabled: bool = True) -> None:
+    """Toggle dispatch logging."""
+    global _LOG
+    _ensure_loaded()
+    import torch
+
+    _LOG = bool(enabled)
+    torch.ops.volta_native.set_config(_ENABLED, _STRICT, _LOG)
+
+
+def is_logging() -> bool:
+    return _LOG
 
 
 def get_stats() -> Dict[str, int]:
