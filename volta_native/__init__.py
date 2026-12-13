@@ -91,6 +91,8 @@ def get_stats() -> Dict[str, int]:
         "fallback_calls",
         "fp8_quant_calls",
         "fp8_dequant_calls",
+        "nvfp4_quant_calls",
+        "nvfp4_dequant_calls",
     )
     return dict(zip(keys, vals))
 

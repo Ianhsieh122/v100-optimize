@@ -138,6 +138,10 @@ if __name__ == "__main__":
         "fp8_gmem_unpack_128x128x32_2cta_nt",
         "fp8_block128_128x128x64_1cta_nt",
         "fp8_gemm_general_kernel",
+        "nvfp4_gmem_unpack_256x128x32_1cta_nt",
+        "nvfp4_gmem_unpack_128x128x32_2cta_nt",
+        "nvfp4_narrow_64x64_nt",
+        "nvfp4_gemm_general_kernel",
     )
     targets = tuple(sys.argv[1:]) if len(sys.argv) > 1 else default_targets
     ok = lint_kernels(targets)

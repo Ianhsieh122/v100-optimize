@@ -60,3 +60,45 @@
 | `LLM 512×4096×4096` | `73.91 TF` | `32.83 TF` | **`71.39 TF`** | **`64.53 TF`** | **`2.17×`** |
 | `LLM 2048×4096×4096` | `77.49 TF` | `59.07 TF` | **`77.23 TF`** | **`75.66 TF`** | **`1.31×`** |
 | `LLM 2048×14336×4096` | `85.72 TF` | `64.23 TF` | **`84.19 TF`** | **`87.25 TF`** | **`1.31×`** |
+
+---
+
+## Phase 3: NVFP4 (E2M1 + 1×16 E4M3FN + FP32 Scale) GEMM + Quant/Dequant
+
+### 1. Verification Gates
+
+- **SASS Linter Gate (`benchmarks/verify_sass.py`)**: **`34 / 34 PASS`** across all Phase 1 (`virtual_bf16`), Phase 2 (`fp8`), and Phase 3 (`nvfp4`) kernels (`HMMA.884` in loop, `LDL=0`, `STL=0`, `loop_HFMA2/HMUL2/HADD2=0`).
+- **Correctness & Integration Gate (`pytest -v tests/test_03_nvfp4.py tests/test_02_fp8.py tests/test_01_virtual_bf16.py`)**: **`144 / 144 PASSED`** in `13.24s` (including all 16 E2M1 codes × E4M3FN scales, `hi_first=True/False`, `SWIZZLE_32_4_4` parity, `comfy-kitchen` `TensorCoreNVFP4Layout` E2E, `F.scaled_mm` / `_scaled_mm_v2`, `cuda:2` RTX 3070 passthrough, and zero-edit `.pth` subprocess).
+
+### 2. Wide-M NVFP4 GEMM Roofline (`benchmarks/bench_nvfp4_phase3.py`)
+
+| Shape | Stock FP16 TC | `comfy-kitchen` Eager | `volta-native` NVFP4 | vs Eager |
+| --- | ---: | ---: | ---: | ---: |
+| `4096×4096×4096` | `88.53 TF` | `50.74 TF` | **`57.28 TF`** | **`1.13×`** |
+| `8192×8192×8192` | `89.04 TF` | `69.80 TF` | `62.42 TF` | `0.89×` |
+| `DiT 4096×3072×3072` | `90.09 TF` | `45.92 TF` | **`51.46 TF`** | **`1.12×`** |
+| `DiT 4096×12288×3072` | `86.16 TF` | `59.85 TF` | `56.81 TF` | `0.95×` |
+| `DiT 16384×3072×3072` | `85.00 TF` | `56.91 TF` | **`57.10 TF`** | **`1.00×`** |
+| `LLM 512×4096×4096` | `76.26 TF` | `19.20 TF` | **`37.04 TF`** | **`1.93×`** |
+| `LLM 2048×4096×4096` | `79.42 TF` | `40.09 TF` | **`52.18 TF`** | **`1.30×`** |
+| `LLM 2048×14336×4096` | `86.26 TF` | `49.41 TF` | **`57.04 TF`** | **`1.15×`** |
+
+### 3. Narrow-M NVFP4 Decode Bandwidth (`benchmarks/bench_nvfp4_phase3.py`)
+
+| Shape | Stock FP16 | `volta-native` NVFP4 | `comfy-kitchen` Eager | NVFP4 Effective BW | vs FP16 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `1×4096×4096` | `55.3 us` | `94.2 us` | `677.9 us` | `100.2 GB/s` | `0.59×` |
+| `4×4096×4096` | `56.3 us` | `94.2 us` | `679.9 us` | `100.2 GB/s` | `0.60×` |
+| `8×4096×4096` | `56.3 us` | `94.2 us` | `681.0 us` | `100.2 GB/s` | `0.60×` |
+| `16×4096×4096` | `57.3 us` | `95.2 us` | `679.9 us` | `99.1 GB/s` | `0.60×` |
+| `32×4096×4096` | `65.5 us` | `96.3 us` | `689.2 us` | `98.0 GB/s` | `0.68×` |
+| `1×14336×4096` | `175.1 us` | `191.5 us` | `2001.9 us` | `172.5 GB/s` | `0.91×` |
+| `8×14336×4096` | `172.0 us` | `192.5 us` | `1998.8 us` | `171.6 GB/s` | `0.89×` |
+| `16×14336×4096` | `176.1 us` | `195.6 us` | `2002.9 us` | `168.9 GB/s` | `0.90×` |
+| `1×5120×17408` | `237.6 us` | **`232.4 us`** | `2946.0 us` | `215.7 GB/s` | **`1.02×`** |
+| `8×5120×17408` | `313.3 us` | **`233.5 us`** | `3025.9 us` | `214.7 GB/s` | **`1.34×`** |
+| `16×3072×12288` | `122.9 us` | `145.4 us` | `1348.6 us` | `146.0 GB/s` | `0.85×` |
+
+> [!NOTE]
+> **3-Iteration Optimization Cap & GV100 Hardware Bottleneck:** After reaching the 3-iteration optimization cap, Wide-M (`57.28–62.42 TF`) and Narrow-M (`98.0–215.7 GB/s`) remain below the `75 TF` / `500 GB/s` stretch targets due to GV100's 16-wide `F2F.F16.F32` XU-pipe bottleneck and `9200`-instruction nibble-unpack + `SWIZZLE_32_4_4` issue-slot overhead in the GMEM→SMEM path (and 25% occupancy at `128` regs in the `64×64` split-K decode path).
+

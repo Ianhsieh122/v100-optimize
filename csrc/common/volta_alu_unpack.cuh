@@ -128,4 +128,126 @@ __device__ __forceinline__ float fp16_to_f32(uint16_t h) {
     return __half2float(*reinterpret_cast<const __half*>(&h));
 }
 
+// ============================================================================
+// Pure-ALU NVFP4 (E2M1 + 1x16 E4M3FN SWIZZLE_32_4_4) Unpack & Quant Helpers
+// ============================================================================
+
+// Exact flat byte offset matching comfy_kitchen.float_utils.to_blocked (SWIZZLE_32_4_4).
+__device__ __forceinline__ int64_t swizzle_32_4_4_offset(int r, int c, int n_col_blocks) {
+    int64_t tile_idx = static_cast<int64_t>(r >> 7) * n_col_blocks + (c >> 2);
+    return (tile_idx << 9) | ((r & 31) << 4) | (((r >> 5) & 3) << 2) | (c & 3);
+}
+
+// Bit-exact E4M3FN -> FP32 for all 254 finite codes (pure INT32 ALU + FP32, zero FP16 pipe).
+__device__ __forceinline__ float e4m3_to_f32_fast(uint32_t b) {
+    uint32_t sign = (b & 0x80u) << 24;
+    uint32_t mag  = b & 0x7Fu;
+    if (mag >= 8u) {
+        return __uint_as_float(sign | ((mag + (120u << 3)) << 20));
+    }
+    float sub = static_cast<float>(mag) * 0.001953125f;  // 2^-9
+    return __uint_as_float(__float_as_uint(sub) | sign);
+}
+
+// Bit-exact E4M3FN * 0.25f -> FP32 for all 254 finite codes (branchless, zero F2F/HMUL2).
+__device__ __forceinline__ float e4m3_to_f32_x025(uint32_t b) {
+    uint32_t sign = (b & 0x80u) << 24;
+    uint32_t mag  = b & 0x7Fu;
+    float norm_f = __uint_as_float(sign | ((mag + (118u << 3)) << 20));
+    float sub_f  = __uint_as_float(__float_as_uint(static_cast<float>(mag) * 0.00048828125f) | sign);
+    return (mag >= 8u) ? norm_f : sub_f;
+}
+
+// Pure INT32 ALU E2M1 nibble -> exact 4.0f * E2M1(nib) in FP32 (+-{0, 2, 4, 6, 8, 12, 16, 24}).
+__device__ __forceinline__ float e2m1_nibble_to_f32_x4(uint32_t nib) {
+    uint32_t sign = (nib & 8u) << 28;
+    uint32_t mag  = nib & 7u;
+    uint32_t f_bits = (mag >= 2u) ? (0x40000000u | (mag << 22)) : (mag << 30);
+    return __uint_as_float(sign | f_bits);
+}
+
+// Unpack 8 packed E2M1 elements (1 uint32_t word = 4 bytes) + pre-scaled float s -> 8 scaled FP16 (uint4).
+template <bool HI_FIRST>
+__device__ __forceinline__ uint4 nvfp4_u1_to_scaled_fp16_u4(uint32_t word, float s) {
+    uint32_t p[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        uint32_t n0 = HI_FIRST ? ((word >> (i * 8 + 4)) & 0xFu) : ((word >> (i * 8)) & 0xFu);
+        uint32_t n1 = HI_FIRST ? ((word >> (i * 8)) & 0xFu) : ((word >> (i * 8 + 4)) & 0xFu);
+        float f0 = e2m1_nibble_to_f32_x4(n0) * s;
+        float f1 = e2m1_nibble_to_f32_x4(n1) * s;
+        __half2 h2 = __floats2half2_rn(f0, f1);
+        p[i] = *reinterpret_cast<const uint32_t*>(&h2);
+    }
+    return make_uint4(p[0], p[1], p[2], p[3]);
+}
+
+// Unpack 16 packed E2M1 elements (uint2 = 8 bytes) + 1 E4M3FN scale -> 16 exact scaled FP16 (2 x uint4).
+// Zero HMUL2/HFMA2/HADD2; scaling runs on FP32 FMA pipe, conversion via F2F.F16.F32.
+template <bool HI_FIRST>
+__device__ __forceinline__ void nvfp4_u2_to_scaled_fp16_u4x2(
+    uint2 packed, uint32_t scale_e4m3_byte, uint4& out0, uint4& out1
+) {
+    float s = e4m3_to_f32_x025(scale_e4m3_byte);
+    out0 = nvfp4_u1_to_scaled_fp16_u4<HI_FIRST>(packed.x, s);
+    out1 = nvfp4_u1_to_scaled_fp16_u4<HI_FIRST>(packed.y, s);
+}
+
+// Branchless IEEE-754 RNE quantization to E2M1 matching comfy_kitchen._f32_to_floatx_unpacked(x, 2, 1).
+__device__ __forceinline__ uint32_t f32_to_e2m1_rn(float val) {
+    uint32_t u = __float_as_uint(val);
+    uint32_t sign = (u >> 28) & 8u;
+    float a = fabsf(val);
+    uint32_t code = static_cast<uint32_t>(a > 0.25f)
+                  + static_cast<uint32_t>(a >= 0.75f)
+                  + static_cast<uint32_t>(a > 1.25f)
+                  + static_cast<uint32_t>(a >= 1.75f)
+                  + static_cast<uint32_t>(a > 2.5f)
+                  + static_cast<uint32_t>(a >= 3.5f)
+                  + static_cast<uint32_t>(a > 5.0f);
+    return sign | code;
+}
+
+// 4-instruction xorshift32 PRNG for software stochastic rounding.
+__device__ __forceinline__ uint32_t xorshift32(uint32_t& state) {
+    state ^= state << 13;
+    state ^= state >> 17;
+    state ^= state << 5;
+    return state;
+}
+
+// Unbiased stochastic rounding to E2M1 over {0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0}.
+__device__ __forceinline__ uint32_t f32_to_e2m1_sr(float val, uint32_t& rng_state) {
+    uint32_t u = __float_as_uint(val);
+    uint32_t sign = (u >> 28) & 8u;
+    float a = fabsf(val);
+    uint32_t r = xorshift32(rng_state);
+    if (a >= 6.0f) {
+        return sign | 7u;
+    }
+    uint32_t base_code;
+    float lo, inv_span;
+    if (a < 2.0f) {
+        // Steps of 0.5: [0, 0.5, 1.0, 1.5, 2.0)
+        float scaled = a * 2.0f;
+        base_code = static_cast<uint32_t>(scaled);
+        lo = static_cast<float>(base_code) * 0.5f;
+        inv_span = 2.0f;
+    } else if (a < 4.0f) {
+        // Steps of 1.0: [2.0, 3.0, 4.0)
+        base_code = (a < 3.0f) ? 4u : 5u;
+        lo = (a < 3.0f) ? 2.0f : 3.0f;
+        inv_span = 1.0f;
+    } else {
+        // [4.0, 6.0)
+        base_code = 6u;
+        lo = 4.0f;
+        inv_span = 0.5f;
+    }
+    float prob = (a - lo) * inv_span;
+    float rand_u = static_cast<float>(r & 0xFFFFFFu) * (1.0f / 16777216.0f);
+    uint32_t code = base_code + static_cast<uint32_t>(rand_u < prob);
+    return sign | code;
+}
+
 }  // namespace volta_native

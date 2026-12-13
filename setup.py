@@ -89,6 +89,8 @@ ext_modules = [
             "csrc/kernels/virtual_bf16_gemm.cu",
             "csrc/kernels/fp8_gemm.cu",
             "csrc/kernels/fp8_quant.cu",
+            "csrc/kernels/nvfp4_gemm.cu",
+            "csrc/kernels/nvfp4_quant.cu",
         ],
         include_dirs=[
             str(ROOT / "csrc"),

@@ -17,7 +17,7 @@ def _activate_comfy_kitchen_if_ready() -> None:
     if _CK_ACTIVATED or "comfy_kitchen" not in sys.modules:
         return
     ck_mod = sys.modules["comfy_kitchen"]
-    if not hasattr(ck_mod, "registry"):
+    if not hasattr(ck_mod, "registry") or not hasattr(ck_mod, "list_backends"):
         return
     try:
         from volta_native.patch_comfy_kitchen import install_comfy_kitchen_patches

@@ -19,6 +19,8 @@ struct VoltaTelemetry {
     std::atomic<uint64_t> fallback_calls{0};
     std::atomic<uint64_t> fp8_quant_calls{0};
     std::atomic<uint64_t> fp8_dequant_calls{0};
+    std::atomic<uint64_t> nvfp4_quant_calls{0};
+    std::atomic<uint64_t> nvfp4_dequant_calls{0};
 };
 
 struct VoltaConfig {

@@ -3,6 +3,7 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
 #include <iostream>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -49,6 +50,40 @@ void launch_quantize_per_tensor_fp8_raw(
 void launch_dequantize_per_tensor_fp8_raw(
     const uint8_t* src, void* dst, const float* scale, int64_t numel,
     bool in_e4m3, int out_dtype, cudaStream_t stream
+);
+
+// Forward declarations from nvfp4_gemm.cu and nvfp4_quant.cu
+int compute_nvfp4_split_k(
+    int M, int N, int K, const uint8_t* A, const uint8_t* B, int64_t sam, int64_t sbn
+);
+
+void launch_nvfp4_gemm_raw(
+    const uint8_t* A, const uint8_t* B,
+    const uint8_t* block_scale_a, const uint8_t* block_scale_b,
+    const float* scale_a, const float* scale_b, const float* alpha_ptr,
+    const void* bias_ptr, int bias_dtype,
+    void* C, float* workspace, int out_dtype,
+    int M, int N, int K,
+    int64_t sam, int64_t sbn, int64_t scm,
+    int split_k, bool hi_first, cudaStream_t stream
+);
+
+void launch_quantize_nvfp4_raw(
+    const void* src, const float* per_tensor_scale,
+    uint8_t* qx, uint8_t* block_scales,
+    float epsilon, int orig_rows, int orig_cols, int padded_rows, int padded_cols,
+    int in_dtype, bool hi_first, bool use_sr, uint32_t seed, cudaStream_t stream
+);
+
+void launch_dequantize_nvfp4_raw(
+    const uint8_t* qx, const float* per_tensor_scale, const uint8_t* block_scales,
+    void* dst, int num_rows, int num_cols,
+    int out_dtype, bool hi_first, cudaStream_t stream
+);
+
+void launch_hadamard_transform_16_raw(
+    const void* src, const float* signs, void* dst,
+    int64_t numel, int dtype_code, cudaStream_t stream
 );
 
 inline void launch_virtual_bf16_gemm(
@@ -500,6 +535,88 @@ at::Tensor aten_scaled_mm_v2_cuda_override(
     at::IntArrayRef contraction_dim,
     bool use_fast_accum
 ) {
+    if (self.scalar_type() == at::kFloat4_e2m1fn_x2 && mat2.scalar_type() == at::kFloat4_e2m1fn_x2) {
+        if (!get_config().enabled.load(std::memory_order_relaxed)
+            || !self.is_cuda() || !mat2.is_cuda()
+            || self.device().index() != mat2.device().index()
+            || !is_device_sm70(self.device().index())) {
+            if (self.is_cuda() && mat2.is_cuda()
+                && (!is_device_sm70(self.device().index()) || self.device().index() != mat2.device().index())) {
+                get_telemetry().passthrough_non_sm70_calls.fetch_add(1, std::memory_order_relaxed);
+            }
+        } else {
+            bool ok = (scale_a.size() == 2 && scale_b.size() == 2
+                    && recipe_a.size() == 2 && recipe_b.size() == 2
+                    && swizzle_a.size() == 2 && swizzle_b.size() == 2
+                    && recipe_a[0] == 2 && recipe_a[1] == 0
+                    && recipe_b[0] == 2 && recipe_b[1] == 0
+                    && swizzle_a[0] == 1 && swizzle_a[1] == 0
+                    && swizzle_b[0] == 1 && swizzle_b[1] == 0
+                    && scale_a[0].scalar_type() == at::kFloat8_e4m3fn
+                    && scale_b[0].scalar_type() == at::kFloat8_e4m3fn);
+            if (ok) {
+                at::Tensor a_u8 = self.view(at::kByte);
+                at::Tensor b_u8 = mat2.t().view(at::kByte);
+                // Inline dispatch to nvfp4_gemm_impl_core via forward call
+                c10::cuda::CUDAGuard device_guard(self.device());
+                at::Tensor a_c = (a_u8.stride(1) == 1) ? a_u8 : a_u8.contiguous();
+                at::Tensor b_c = (b_u8.stride(1) == 1) ? b_u8 : b_u8.contiguous();
+                int M = static_cast<int>(a_c.size(0));
+                int N = static_cast<int>(b_c.size(0));
+                int K = static_cast<int>(a_c.size(1)) * 2;
+                at::ScalarType target_dt = out_dtype.value_or(at::kBFloat16);
+                int out_code = fp_dtype_to_code(target_dt);
+                TORCH_CHECK(out_code >= 0, "volta_native nvfp4_gemm: unsupported out_dtype");
+                at::Tensor out = at::empty({M, N}, a_c.options().dtype(target_dt));
+                if (M > 0 && N > 0 && K > 0) {
+                    at::Tensor sa = scale_a[1].to(self.device(), at::kFloat);
+                    at::Tensor sb = scale_b[1].to(self.device(), at::kFloat);
+                    at::Tensor bsa = scale_a[0].view(at::kByte).contiguous();
+                    at::Tensor bsb = scale_b[0].view(at::kByte).contiguous();
+                    const void* bias_ptr = nullptr;
+                    int bias_dtype_code = 0;
+                    at::Tensor bias_contig;
+                    if (bias.has_value() && bias->defined()) {
+                        bias_dtype_code = fp_dtype_to_code(bias->scalar_type());
+                        TORCH_CHECK(bias_dtype_code >= 0, "volta_native nvfp4_gemm: unsupported bias dtype");
+                        bias_contig = bias->is_contiguous() ? *bias : bias->contiguous();
+                        bias_ptr = bias_contig.data_ptr();
+                    }
+                    const uint8_t* a_ptr = a_c.data_ptr<uint8_t>();
+                    const uint8_t* b_ptr = b_c.data_ptr<uint8_t>();
+                    int split_k = compute_nvfp4_split_k(M, N, K, a_ptr, b_ptr, a_c.stride(0), b_c.stride(0));
+                    at::Tensor ws;
+                    float* ws_ptr = nullptr;
+                    if (split_k > 1) {
+                        ws = at::empty({split_k, M, N}, a_c.options().dtype(at::kFloat));
+                        ws_ptr = ws.data_ptr<float>();
+                    }
+                    cudaStream_t stream = c10::cuda::getCurrentCUDAStream(self.device().index()).stream();
+                    launch_nvfp4_gemm_raw(
+                        a_ptr, b_ptr, bsa.data_ptr<uint8_t>(), bsb.data_ptr<uint8_t>(),
+                        sa.data_ptr<float>(), sb.data_ptr<float>(), nullptr,
+                        bias_ptr, bias_dtype_code, out.data_ptr(), ws_ptr, out_code,
+                        M, N, K, a_c.stride(0), b_c.stride(0), out.stride(0),
+                        split_k, true, stream);
+                } else if (M > 0 && N > 0) {
+                    out.zero_();
+                }
+                get_telemetry().nvfp4_mm_calls.fetch_add(1, std::memory_order_relaxed);
+                return out;
+            }
+            if (get_config().strict_mode.load(std::memory_order_relaxed)) {
+                TORCH_CHECK(false, "VOLTA_NATIVE_STRICT: aten::_scaled_mm_v2 NVFP4 unsupported recipe");
+            }
+            get_telemetry().fallback_calls.fetch_add(1, std::memory_order_relaxed);
+        }
+        auto target_dt = out_dtype.value_or(at::kBFloat16);
+        auto out = at::empty({self.size(0), mat2.size(1)}, self.options().dtype(target_dt));
+        at::_scaled_mm_v2_out(
+            out, self, mat2, scale_a, recipe_a, swizzle_a, scale_b, recipe_b, swizzle_b,
+            bias, out_dtype, contraction_dim, use_fast_accum);
+        return out;
+    }
+
     if (should_intercept_fp8(self, mat2)) {
         bool swizzle_ok = (swizzle_a.empty() || swizzle_a[0] == 0)
                        && (swizzle_b.empty() || swizzle_b[0] == 0);
@@ -535,6 +652,242 @@ at::Tensor aten_scaled_mm_v2_cuda_override(
     return out;
 }
 
+// ============================================================================
+// Phase 3: NVFP4 GEMM + Quantize / Dequantize + Hadamard + SR
+// ============================================================================
+
+// Reusable per-device Split-K workspace to avoid at::empty overhead in Narrow-M decode
+inline float* get_nvfp4_splitk_workspace(int device_idx, int64_t needed_floats, const c10::TensorOptions& opts) {
+    static std::mutex ws_mutex;
+    static at::Tensor ws_cache[32];
+    if (device_idx < 0 || device_idx >= 32) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(ws_mutex);
+    if (!ws_cache[device_idx].defined() || ws_cache[device_idx].numel() < needed_floats) {
+        int64_t alloc_floats = std::max(needed_floats, int64_t(16 * 32 * 16384));
+        ws_cache[device_idx] = at::empty({alloc_floats}, opts.dtype(at::kFloat));
+    }
+    return ws_cache[device_idx].data_ptr<float>();
+}
+
+inline at::Tensor nvfp4_gemm_op(
+    const at::Tensor& a,
+    const at::Tensor& b,
+    const at::Tensor& tensor_scale_a,
+    const at::Tensor& tensor_scale_b,
+    const at::Tensor& block_scale_a,
+    const at::Tensor& block_scale_b,
+    const c10::optional<at::Tensor>& bias_opt,
+    c10::optional<at::ScalarType> out_dtype_opt,
+    const c10::optional<at::Tensor>& alpha_opt,
+    bool hi_first
+) {
+    TORCH_CHECK(a.is_cuda() && b.is_cuda(), "volta_native::nvfp4_gemm expects CUDA tensors");
+    TORCH_CHECK(a.dim() == 2 && b.dim() == 2, "volta_native::nvfp4_gemm expects 2D tensors");
+    TORCH_CHECK(a.size(1) == b.size(1), "volta_native::nvfp4_gemm K/2 mismatch");
+    c10::cuda::CUDAGuard device_guard(a.device());
+
+    at::Tensor a_c = (a.stride(1) == 1) ? a.view(at::kByte) : a.view(at::kByte).contiguous();
+    at::Tensor b_c = (b.stride(1) == 1) ? b.view(at::kByte) : b.view(at::kByte).contiguous();
+
+    int M = static_cast<int>(a_c.size(0));
+    int N = static_cast<int>(b_c.size(0));
+    int K = static_cast<int>(a_c.size(1)) * 2;
+    TORCH_CHECK(K % 16 == 0, "volta_native::nvfp4_gemm requires K divisible by 16");
+
+    at::ScalarType target_dt = out_dtype_opt.value_or(at::kBFloat16);
+    int out_code = fp_dtype_to_code(target_dt);
+    TORCH_CHECK(out_code >= 0, "volta_native::nvfp4_gemm: unsupported out_dtype");
+
+    at::Tensor out = at::empty({M, N}, a_c.options().dtype(target_dt));
+    if (M == 0 || N == 0) return out;
+    if (K == 0) {
+        if (bias_opt.has_value() && bias_opt->defined()) {
+            out.copy_(bias_opt->to(target_dt));
+        } else {
+            out.zero_();
+        }
+        return out;
+    }
+
+    at::Tensor sa = (tensor_scale_a.scalar_type() == at::kFloat && tensor_scale_a.device() == a.device())
+        ? tensor_scale_a : tensor_scale_a.to(a.device(), at::kFloat);
+    at::Tensor sb = (tensor_scale_b.scalar_type() == at::kFloat && tensor_scale_b.device() == a.device())
+        ? tensor_scale_b : tensor_scale_b.to(a.device(), at::kFloat);
+    at::Tensor bsa = block_scale_a.view(at::kByte).contiguous();
+    at::Tensor bsb = block_scale_b.view(at::kByte).contiguous();
+
+    at::Tensor alpha_f;
+    const float* alpha_ptr = nullptr;
+    if (alpha_opt.has_value() && alpha_opt->defined()) {
+        alpha_f = (alpha_opt->scalar_type() == at::kFloat && alpha_opt->device() == a.device())
+            ? *alpha_opt : alpha_opt->to(a.device(), at::kFloat);
+        alpha_ptr = alpha_f.data_ptr<float>();
+    }
+
+    const void* bias_ptr = nullptr;
+    int bias_dtype_code = 0;
+    at::Tensor bias_contig;
+    if (bias_opt.has_value() && bias_opt->defined()) {
+        const at::Tensor& bi = *bias_opt;
+        TORCH_CHECK(bi.device() == a.device() && bi.dim() == 1 && bi.size(0) == N,
+                    "volta_native::nvfp4_gemm: bias must be 1D [N] on same device");
+        bias_dtype_code = fp_dtype_to_code(bi.scalar_type());
+        TORCH_CHECK(bias_dtype_code >= 0, "volta_native::nvfp4_gemm: unsupported bias dtype");
+        bias_contig = bi.is_contiguous() ? bi : bi.contiguous();
+        bias_ptr = bias_contig.data_ptr();
+    }
+
+    const uint8_t* a_ptr = a_c.data_ptr<uint8_t>();
+    const uint8_t* b_ptr = b_c.data_ptr<uint8_t>();
+    int split_k = compute_nvfp4_split_k(M, N, K, a_ptr, b_ptr, a_c.stride(0), b_c.stride(0));
+    float* ws_ptr = nullptr;
+    at::Tensor ws_fallback;
+    if (split_k > 1) {
+        int64_t needed = static_cast<int64_t>(split_k) * M * N;
+        ws_ptr = get_nvfp4_splitk_workspace(a.device().index(), needed, a_c.options());
+        if (ws_ptr == nullptr) {
+            ws_fallback = at::empty({needed}, a_c.options().dtype(at::kFloat));
+            ws_ptr = ws_fallback.data_ptr<float>();
+        }
+    }
+
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream(a.device().index()).stream();
+    launch_nvfp4_gemm_raw(
+        a_ptr, b_ptr, bsa.data_ptr<uint8_t>(), bsb.data_ptr<uint8_t>(),
+        sa.data_ptr<float>(), sb.data_ptr<float>(), alpha_ptr,
+        bias_ptr, bias_dtype_code, out.data_ptr(), ws_ptr, out_code,
+        M, N, K, a_c.stride(0), b_c.stride(0), out.stride(0),
+        split_k, hi_first, stream);
+
+    get_telemetry().nvfp4_mm_calls.fetch_add(1, std::memory_order_relaxed);
+    if (get_config().log_enabled.load(std::memory_order_relaxed)) {
+        std::cerr << "[volta_native] nvfp4_gemm (" << M << "x" << N << "x" << K
+                  << ", split_k=" << split_k << ")\n";
+    }
+    return out;
+}
+
+inline std::tuple<at::Tensor, at::Tensor> quantize_nvfp4_core(
+    const at::Tensor& x,
+    const at::Tensor& per_tensor_scale,
+    double epsilon,
+    bool pad_16x,
+    bool hi_first,
+    bool use_sr,
+    int64_t seed
+) {
+    TORCH_CHECK(x.is_cuda() && x.dim() == 2, "volta_native::quantize_nvfp4 expects 2D CUDA tensor");
+    int in_code = fp_dtype_to_code(x.scalar_type());
+    TORCH_CHECK(in_code >= 0, "volta_native::quantize_nvfp4: unsupported input dtype");
+
+    c10::cuda::CUDAGuard device_guard(x.device());
+    at::Tensor x_c = x.is_contiguous() ? x : x.contiguous();
+    int orig_rows = static_cast<int>(x_c.size(0));
+    int orig_cols = static_cast<int>(x_c.size(1));
+    int padded_rows = pad_16x ? ((orig_rows + 15) / 16) * 16 : orig_rows;
+    int padded_cols = pad_16x ? ((orig_cols + 15) / 16) * 16 : orig_cols;
+    TORCH_CHECK(padded_cols % 16 == 0,
+                "volta_native::quantize_nvfp4: cols must be divisible by 16 when pad_16x=False");
+
+    at::Tensor pts = (per_tensor_scale.scalar_type() == at::kFloat && per_tensor_scale.device() == x.device())
+        ? per_tensor_scale : per_tensor_scale.to(x.device(), at::kFloat);
+
+    at::Tensor qx = at::empty({padded_rows, padded_cols / 2}, x.options().dtype(at::kByte));
+    int scale_rows = ((padded_rows + 127) / 128) * 128;
+    int scale_cols = (((padded_cols / 16) + 3) / 4) * 4;
+    at::Tensor sx_u8 = at::zeros({scale_rows, scale_cols}, x.options().dtype(at::kByte));
+
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream(x.device().index()).stream();
+    launch_quantize_nvfp4_raw(
+        x_c.data_ptr(), pts.data_ptr<float>(),
+        qx.data_ptr<uint8_t>(), sx_u8.data_ptr<uint8_t>(),
+        static_cast<float>(epsilon), orig_rows, orig_cols, padded_rows, padded_cols,
+        in_code, hi_first, use_sr, static_cast<uint32_t>(seed), stream);
+
+    get_telemetry().nvfp4_quant_calls.fetch_add(1, std::memory_order_relaxed);
+    return std::make_tuple(qx, sx_u8.view(at::kFloat8_e4m3fn));
+}
+
+std::tuple<at::Tensor, at::Tensor> quantize_nvfp4_op(
+    const at::Tensor& x,
+    const at::Tensor& per_tensor_scale,
+    double epsilon,
+    bool pad_16x,
+    bool hi_first
+) {
+    return quantize_nvfp4_core(x, per_tensor_scale, epsilon, pad_16x, hi_first, false, 0);
+}
+
+std::tuple<at::Tensor, at::Tensor> quantize_nvfp4_sr_op(
+    const at::Tensor& x,
+    const at::Tensor& per_tensor_scale,
+    int64_t seed,
+    double epsilon,
+    bool pad_16x,
+    bool hi_first
+) {
+    return quantize_nvfp4_core(x, per_tensor_scale, epsilon, pad_16x, hi_first, true, seed);
+}
+
+at::Tensor dequantize_nvfp4_op(
+    const at::Tensor& qx,
+    const at::Tensor& per_tensor_scale,
+    const at::Tensor& block_scales,
+    at::ScalarType output_type,
+    bool hi_first
+) {
+    TORCH_CHECK(qx.is_cuda() && qx.dim() == 2, "volta_native::dequantize_nvfp4 expects 2D CUDA tensor");
+    int out_code = fp_dtype_to_code(output_type);
+    TORCH_CHECK(out_code >= 0, "volta_native::dequantize_nvfp4: unsupported output_type");
+
+    c10::cuda::CUDAGuard device_guard(qx.device());
+    at::Tensor qx_c = qx.is_contiguous() ? qx.view(at::kByte) : qx.view(at::kByte).contiguous();
+    at::Tensor pts = (per_tensor_scale.scalar_type() == at::kFloat && per_tensor_scale.device() == qx.device())
+        ? per_tensor_scale : per_tensor_scale.to(qx.device(), at::kFloat);
+    at::Tensor bs_c = block_scales.view(at::kByte).contiguous();
+
+    int num_rows = static_cast<int>(qx_c.size(0));
+    int num_cols = static_cast<int>(qx_c.size(1)) * 2;
+    TORCH_CHECK(num_cols % 16 == 0, "volta_native::dequantize_nvfp4: num_cols must be divisible by 16");
+
+    at::Tensor out = at::empty({num_rows, num_cols}, qx.options().dtype(output_type));
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream(qx.device().index()).stream();
+    launch_dequantize_nvfp4_raw(
+        qx_c.data_ptr<uint8_t>(), pts.data_ptr<float>(), bs_c.data_ptr<uint8_t>(),
+        out.data_ptr(), num_rows, num_cols, out_code, hi_first, stream);
+
+    get_telemetry().nvfp4_dequant_calls.fetch_add(1, std::memory_order_relaxed);
+    return out;
+}
+
+at::Tensor hadamard_transform_16_op(
+    const at::Tensor& x,
+    const c10::optional<at::Tensor>& signs_opt
+) {
+    TORCH_CHECK(x.is_cuda() && x.size(-1) % 16 == 0, "hadamard_transform_16: CUDA tensor with last dim % 16 == 0 required");
+    int dtype_code = fp_dtype_to_code(x.scalar_type());
+    TORCH_CHECK(dtype_code >= 0, "hadamard_transform_16: unsupported dtype");
+
+    c10::cuda::CUDAGuard device_guard(x.device());
+    at::Tensor x_c = x.is_contiguous() ? x : x.contiguous();
+    at::Tensor out = at::empty_like(x_c);
+
+    const float* signs_ptr = nullptr;
+    at::Tensor signs_f;
+    if (signs_opt.has_value() && signs_opt->defined()) {
+        TORCH_CHECK(signs_opt->numel() == 16, "hadamard_transform_16: signs must have 16 elements");
+        signs_f = signs_opt->to(x.device(), at::kFloat).contiguous();
+        signs_ptr = signs_f.data_ptr<float>();
+    }
+
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream(x.device().index()).stream();
+    launch_hadamard_transform_16_raw(
+        x_c.data_ptr(), signs_ptr, out.data_ptr(), x_c.numel(), dtype_code, stream);
+    return out;
+}
+
 std::vector<int64_t> get_stats_op() {
     auto& t = get_telemetry();
     return {
@@ -549,6 +902,8 @@ std::vector<int64_t> get_stats_op() {
         static_cast<int64_t>(t.fallback_calls.load(std::memory_order_relaxed)),
         static_cast<int64_t>(t.fp8_quant_calls.load(std::memory_order_relaxed)),
         static_cast<int64_t>(t.fp8_dequant_calls.load(std::memory_order_relaxed)),
+        static_cast<int64_t>(t.nvfp4_quant_calls.load(std::memory_order_relaxed)),
+        static_cast<int64_t>(t.nvfp4_dequant_calls.load(std::memory_order_relaxed)),
     };
 }
 
@@ -565,6 +920,8 @@ void reset_stats_op() {
     t.fallback_calls.store(0, std::memory_order_relaxed);
     t.fp8_quant_calls.store(0, std::memory_order_relaxed);
     t.fp8_dequant_calls.store(0, std::memory_order_relaxed);
+    t.nvfp4_quant_calls.store(0, std::memory_order_relaxed);
+    t.nvfp4_dequant_calls.store(0, std::memory_order_relaxed);
 }
 
 void set_config_op(bool enabled, bool strict_mode, bool log_enabled) {
@@ -588,6 +945,11 @@ TORCH_LIBRARY(volta_native, m) {
     m.def("fp8_gemm(Tensor self, Tensor mat2, Tensor scale_a, Tensor scale_b, int scale_mode, Tensor? bias=None, ScalarType? out_dtype=None) -> Tensor");
     m.def("quantize_per_tensor_fp8(Tensor x, Tensor scale, ScalarType output_type) -> Tensor");
     m.def("dequantize_per_tensor_fp8(Tensor x, Tensor scale, ScalarType output_type) -> Tensor");
+    m.def("nvfp4_gemm(Tensor a, Tensor b, Tensor tensor_scale_a, Tensor tensor_scale_b, Tensor block_scale_a, Tensor block_scale_b, Tensor? bias=None, ScalarType? out_dtype=None, Tensor? alpha=None, bool hi_first=True) -> Tensor");
+    m.def("quantize_nvfp4(Tensor x, Tensor per_tensor_scale, float epsilon=0.0, bool pad_16x=False, bool hi_first=True) -> (Tensor, Tensor)");
+    m.def("quantize_nvfp4_sr(Tensor x, Tensor per_tensor_scale, int seed=1, float epsilon=0.0, bool pad_16x=False, bool hi_first=True) -> (Tensor, Tensor)");
+    m.def("dequantize_nvfp4(Tensor qx, Tensor per_tensor_scale, Tensor block_scales, ScalarType output_type, bool hi_first=True) -> Tensor");
+    m.def("hadamard_transform_16(Tensor x, Tensor? signs=None) -> Tensor");
     m.def("get_stats() -> int[]");
     m.def("reset_stats() -> ()");
     m.def("set_config(bool enabled, bool strict_mode, bool log_enabled) -> ()");
@@ -601,6 +963,11 @@ TORCH_LIBRARY_IMPL(volta_native, CUDA, m) {
     m.impl("fp8_gemm", &volta_native::fp8_gemm_op);
     m.impl("quantize_per_tensor_fp8", &volta_native::quantize_per_tensor_fp8_op);
     m.impl("dequantize_per_tensor_fp8", &volta_native::dequantize_per_tensor_fp8_op);
+    m.impl("nvfp4_gemm", &volta_native::nvfp4_gemm_op);
+    m.impl("quantize_nvfp4", &volta_native::quantize_nvfp4_op);
+    m.impl("quantize_nvfp4_sr", &volta_native::quantize_nvfp4_sr_op);
+    m.impl("dequantize_nvfp4", &volta_native::dequantize_nvfp4_op);
+    m.impl("hadamard_transform_16", &volta_native::hadamard_transform_16_op);
 }
 
 TORCH_LIBRARY_IMPL(volta_native, CatchAll, m) {
