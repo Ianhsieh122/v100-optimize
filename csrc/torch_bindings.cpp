@@ -86,6 +86,38 @@ void launch_hadamard_transform_16_raw(
     int64_t numel, int dtype_code, cudaStream_t stream
 );
 
+// Forward declarations from volta_flash_attn.cu
+void launch_volta_flash_attn_fwd_raw(
+    const uint16_t* Q, const uint16_t* K, const uint16_t* V,
+    uint16_t* O, float* LSE,
+    int B, int H_q, int H_kv, int Sq, int Skv, int D,
+    int64_t q_sb, int64_t q_sh, int64_t q_ss,
+    int64_t k_sb, int64_t k_sh, int64_t k_ss,
+    int64_t v_sb, int64_t v_sh, int64_t v_ss,
+    int64_t o_sb, int64_t o_sh, int64_t o_ss,
+    int64_t lse_sb, int64_t lse_sh,
+    float softmax_scale, bool is_bf16, bool is_causal, cudaStream_t stream
+);
+
+void launch_volta_flash_attn_bwd_raw(
+    const uint16_t* Q, const uint16_t* K, const uint16_t* V,
+    const uint16_t* O, const uint16_t* dO,
+    const float* LSE, float* Delta,
+    uint16_t* dQ, uint16_t* dK, uint16_t* dV,
+    int B, int H_q, int H_kv, int Sq, int Skv, int D,
+    int64_t q_sb, int64_t q_sh, int64_t q_ss,
+    int64_t k_sb, int64_t k_sh, int64_t k_ss,
+    int64_t v_sb, int64_t v_sh, int64_t v_ss,
+    int64_t o_sb, int64_t o_sh, int64_t o_ss,
+    int64_t do_sb, int64_t do_sh, int64_t do_ss,
+    int64_t dq_sb, int64_t dq_sh, int64_t dq_ss,
+    int64_t dk_sb, int64_t dk_sh, int64_t dk_ss,
+    int64_t dv_sb, int64_t dv_sh, int64_t dv_ss,
+    int64_t lse_sb, int64_t lse_sh,
+    int64_t delta_sb, int64_t delta_sh,
+    float softmax_scale, bool is_bf16, bool is_causal, cudaStream_t stream
+);
+
 inline void launch_virtual_bf16_gemm(
     const at::Tensor& self,
     const at::Tensor& mat2,
@@ -935,6 +967,165 @@ bool is_sm70_device_op(int64_t device_idx) {
     return is_device_sm70(static_cast<int>(device_idx));
 }
 
+bool is_strict_mode_op() {
+    return get_config().strict_mode.load(std::memory_order_relaxed);
+}
+
+void record_sdpa_event_op(int64_t event_type) {
+    if (event_type == 0) {
+        get_telemetry().passthrough_non_sm70_calls.fetch_add(1, std::memory_order_relaxed);
+    } else if (event_type == 1) {
+        get_telemetry().passthrough_other_dtype_calls.fetch_add(1, std::memory_order_relaxed);
+    } else if (event_type == 2) {
+        get_telemetry().fallback_calls.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+inline at::Tensor ensure_fa_aligned_4d(const at::Tensor& t) {
+    if (t.stride(3) == 1 && (t.stride(2) % 8 == 0) &&
+        (reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0)) {
+        return t;
+    }
+    return t.contiguous();
+}
+
+std::tuple<at::Tensor, at::Tensor> flash_attn_fwd_op(
+    const at::Tensor& q,
+    const at::Tensor& k,
+    const at::Tensor& v,
+    bool is_causal,
+    c10::optional<double> scale_opt
+) {
+    TORCH_CHECK(q.is_cuda() && k.is_cuda() && v.is_cuda(), "volta_native::flash_attn_fwd expects CUDA tensors");
+    TORCH_CHECK(q.dim() == 4 && k.dim() == 4 && v.dim() == 4, "volta_native::flash_attn_fwd expects 4D [B, H, S, D]");
+    TORCH_CHECK(q.device() == k.device() && q.device() == v.device(), "volta_native::flash_attn_fwd device mismatch");
+    TORCH_CHECK(q.scalar_type() == k.scalar_type() && q.scalar_type() == v.scalar_type(),
+                "volta_native::flash_attn_fwd dtype mismatch");
+    bool is_bf16 = (q.scalar_type() == at::kBFloat16);
+    TORCH_CHECK(is_bf16 || q.scalar_type() == at::kHalf, "volta_native::flash_attn_fwd expects bf16 or fp16");
+
+    int B = static_cast<int>(q.size(0));
+    int H_q = static_cast<int>(q.size(1));
+    int Sq = static_cast<int>(q.size(2));
+    int D = static_cast<int>(q.size(3));
+    int H_kv = static_cast<int>(k.size(1));
+    int Skv = static_cast<int>(k.size(2));
+    TORCH_CHECK(k.size(0) == B && v.size(0) == B, "volta_native::flash_attn_fwd batch mismatch");
+    TORCH_CHECK(v.size(1) == H_kv && H_kv > 0 && H_q % H_kv == 0, "volta_native::flash_attn_fwd head mismatch");
+    TORCH_CHECK(v.size(2) == Skv && k.size(3) == D && v.size(3) == D, "volta_native::flash_attn_fwd shape mismatch");
+    TORCH_CHECK(D == 64 || D == 96 || D == 128, "volta_native::flash_attn_fwd supports head_dim in {64, 96, 128}");
+
+    c10::cuda::CUDAGuard device_guard(q.device());
+    at::Tensor q_c = ensure_fa_aligned_4d(q);
+    at::Tensor k_c = ensure_fa_aligned_4d(k);
+    at::Tensor v_c = ensure_fa_aligned_4d(v);
+
+    at::Tensor out = at::empty({B, H_q, Sq, D}, q.options());
+    at::Tensor lse = at::empty({B, H_q, Sq}, q.options().dtype(at::kFloat));
+
+    if (B > 0 && H_q > 0 && Sq > 0 && Skv > 0) {
+        float softmax_scale = scale_opt.has_value()
+            ? static_cast<float>(*scale_opt)
+            : (1.0f / std::sqrt(static_cast<float>(D)));
+        cudaStream_t stream = c10::cuda::getCurrentCUDAStream(q.device().index()).stream();
+        launch_volta_flash_attn_fwd_raw(
+            reinterpret_cast<const uint16_t*>(q_c.data_ptr()),
+            reinterpret_cast<const uint16_t*>(k_c.data_ptr()),
+            reinterpret_cast<const uint16_t*>(v_c.data_ptr()),
+            reinterpret_cast<uint16_t*>(out.data_ptr()),
+            lse.data_ptr<float>(),
+            B, H_q, H_kv, Sq, Skv, D,
+            q_c.stride(0), q_c.stride(1), q_c.stride(2),
+            k_c.stride(0), k_c.stride(1), k_c.stride(2),
+            v_c.stride(0), v_c.stride(1), v_c.stride(2),
+            out.stride(0), out.stride(1), out.stride(2),
+            lse.stride(0), lse.stride(1),
+            softmax_scale, is_bf16, is_causal, stream);
+    } else if (B > 0 && H_q > 0 && Sq > 0) {
+        out.zero_();
+        lse.fill_(-std::numeric_limits<float>::infinity());
+    }
+
+    get_telemetry().sdpa_calls.fetch_add(1, std::memory_order_relaxed);
+    if (get_config().log_enabled.load(std::memory_order_relaxed)) {
+        std::cerr << "[volta_native] flash_attn_fwd (B=" << B << ", H_q=" << H_q
+                  << ", H_kv=" << H_kv << ", Sq=" << Sq << ", Skv=" << Skv
+                  << ", D=" << D << ", causal=" << is_causal << ")\n";
+    }
+    return std::make_tuple(out, lse);
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> flash_attn_bwd_op(
+    const at::Tensor& grad_out,
+    const at::Tensor& q,
+    const at::Tensor& k,
+    const at::Tensor& v,
+    const at::Tensor& out,
+    const at::Tensor& lse,
+    bool is_causal,
+    c10::optional<double> scale_opt
+) {
+    TORCH_CHECK(q.is_cuda() && k.is_cuda() && v.is_cuda() && out.is_cuda() && grad_out.is_cuda(),
+                "volta_native::flash_attn_bwd expects CUDA tensors");
+    bool is_bf16 = (q.scalar_type() == at::kBFloat16);
+    TORCH_CHECK(is_bf16 || q.scalar_type() == at::kHalf, "volta_native::flash_attn_bwd expects bf16 or fp16");
+
+    int B = static_cast<int>(q.size(0));
+    int H_q = static_cast<int>(q.size(1));
+    int Sq = static_cast<int>(q.size(2));
+    int D = static_cast<int>(q.size(3));
+    int H_kv = static_cast<int>(k.size(1));
+    int Skv = static_cast<int>(k.size(2));
+
+    c10::cuda::CUDAGuard device_guard(q.device());
+    at::Tensor q_c = ensure_fa_aligned_4d(q);
+    at::Tensor k_c = ensure_fa_aligned_4d(k);
+    at::Tensor v_c = ensure_fa_aligned_4d(v);
+    at::Tensor out_c = ensure_fa_aligned_4d(out);
+    at::Tensor do_c = ensure_fa_aligned_4d(grad_out);
+    at::Tensor lse_c = lse.is_contiguous() ? lse : lse.contiguous();
+
+    at::Tensor dq = at::empty({B, H_q, Sq, D}, q.options());
+    at::Tensor dk = at::empty({B, H_kv, Skv, D}, k.options());
+    at::Tensor dv = at::empty({B, H_kv, Skv, D}, v.options());
+
+    if (B > 0 && H_q > 0 && Sq > 0 && Skv > 0) {
+        at::Tensor delta = at::empty({B, H_q, Sq}, q.options().dtype(at::kFloat));
+        float softmax_scale = scale_opt.has_value()
+            ? static_cast<float>(*scale_opt)
+            : (1.0f / std::sqrt(static_cast<float>(D)));
+        cudaStream_t stream = c10::cuda::getCurrentCUDAStream(q.device().index()).stream();
+        launch_volta_flash_attn_bwd_raw(
+            reinterpret_cast<const uint16_t*>(q_c.data_ptr()),
+            reinterpret_cast<const uint16_t*>(k_c.data_ptr()),
+            reinterpret_cast<const uint16_t*>(v_c.data_ptr()),
+            reinterpret_cast<const uint16_t*>(out_c.data_ptr()),
+            reinterpret_cast<const uint16_t*>(do_c.data_ptr()),
+            lse_c.data_ptr<float>(),
+            delta.data_ptr<float>(),
+            reinterpret_cast<uint16_t*>(dq.data_ptr()),
+            reinterpret_cast<uint16_t*>(dk.data_ptr()),
+            reinterpret_cast<uint16_t*>(dv.data_ptr()),
+            B, H_q, H_kv, Sq, Skv, D,
+            q_c.stride(0), q_c.stride(1), q_c.stride(2),
+            k_c.stride(0), k_c.stride(1), k_c.stride(2),
+            v_c.stride(0), v_c.stride(1), v_c.stride(2),
+            out_c.stride(0), out_c.stride(1), out_c.stride(2),
+            do_c.stride(0), do_c.stride(1), do_c.stride(2),
+            dq.stride(0), dq.stride(1), dq.stride(2),
+            dk.stride(0), dk.stride(1), dk.stride(2),
+            dv.stride(0), dv.stride(1), dv.stride(2),
+            lse_c.stride(0), lse_c.stride(1),
+            delta.stride(0), delta.stride(1),
+            softmax_scale, is_bf16, is_causal, stream);
+    } else {
+        dq.zero_();
+        dk.zero_();
+        dv.zero_();
+    }
+    return std::make_tuple(dq, dk, dv);
+}
+
 }  // namespace
 }  // namespace volta_native
 
@@ -950,10 +1141,14 @@ TORCH_LIBRARY(volta_native, m) {
     m.def("quantize_nvfp4_sr(Tensor x, Tensor per_tensor_scale, int seed=1, float epsilon=0.0, bool pad_16x=False, bool hi_first=True) -> (Tensor, Tensor)");
     m.def("dequantize_nvfp4(Tensor qx, Tensor per_tensor_scale, Tensor block_scales, ScalarType output_type, bool hi_first=True) -> Tensor");
     m.def("hadamard_transform_16(Tensor x, Tensor? signs=None) -> Tensor");
+    m.def("flash_attn_fwd(Tensor q, Tensor k, Tensor v, bool is_causal=False, float? scale=None) -> (Tensor, Tensor)");
+    m.def("flash_attn_bwd(Tensor grad_out, Tensor q, Tensor k, Tensor v, Tensor out, Tensor lse, bool is_causal=False, float? scale=None) -> (Tensor, Tensor, Tensor)");
     m.def("get_stats() -> int[]");
     m.def("reset_stats() -> ()");
     m.def("set_config(bool enabled, bool strict_mode, bool log_enabled) -> ()");
     m.def("is_sm70_device(int device_idx) -> bool");
+    m.def("is_strict_mode() -> bool");
+    m.def("record_sdpa_event(int event_type) -> ()");
 }
 
 TORCH_LIBRARY_IMPL(volta_native, CUDA, m) {
@@ -968,6 +1163,8 @@ TORCH_LIBRARY_IMPL(volta_native, CUDA, m) {
     m.impl("quantize_nvfp4_sr", &volta_native::quantize_nvfp4_sr_op);
     m.impl("dequantize_nvfp4", &volta_native::dequantize_nvfp4_op);
     m.impl("hadamard_transform_16", &volta_native::hadamard_transform_16_op);
+    m.impl("flash_attn_fwd", &volta_native::flash_attn_fwd_op);
+    m.impl("flash_attn_bwd", &volta_native::flash_attn_bwd_op);
 }
 
 TORCH_LIBRARY_IMPL(volta_native, CatchAll, m) {
@@ -975,6 +1172,8 @@ TORCH_LIBRARY_IMPL(volta_native, CatchAll, m) {
     m.impl("reset_stats", &volta_native::reset_stats_op);
     m.impl("set_config", &volta_native::set_config_op);
     m.impl("is_sm70_device", &volta_native::is_sm70_device_op);
+    m.impl("is_strict_mode", &volta_native::is_strict_mode_op);
+    m.impl("record_sdpa_event", &volta_native::record_sdpa_event_op);
 }
 
 TORCH_LIBRARY_IMPL(aten, CUDA, m) {

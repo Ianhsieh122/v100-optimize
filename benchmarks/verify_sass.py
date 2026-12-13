@@ -142,6 +142,9 @@ if __name__ == "__main__":
         "nvfp4_gmem_unpack_128x128x32_2cta_nt",
         "nvfp4_narrow_64x64_nt",
         "nvfp4_gemm_general_kernel",
+        "volta_flash_attn_fwd_kernel",
+        "volta_flash_attn_bwd_dq_kernel",
+        "volta_flash_attn_bwd_dkv_kernel",
     )
     targets = tuple(sys.argv[1:]) if len(sys.argv) > 1 else default_targets
     ok = lint_kernels(targets)

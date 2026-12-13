@@ -102,3 +102,48 @@
 > [!NOTE]
 > **3-Iteration Optimization Cap & GV100 Hardware Bottleneck:** After reaching the 3-iteration optimization cap, Wide-M (`57.28–62.42 TF`) and Narrow-M (`98.0–215.7 GB/s`) remain below the `75 TF` / `500 GB/s` stretch targets due to GV100's 16-wide `F2F.F16.F32` XU-pipe bottleneck and `9200`-instruction nibble-unpack + `SWIZZLE_32_4_4` issue-slot overhead in the GMEM→SMEM path (and 25% occupancy at `128` regs in the `64×64` split-K decode path).
 
+
+---
+
+## Phase 4: BF16-Safe Volta `sm_70` FlashAttention SDPA (Forward + Backward)
+
+### 1. Verification Gates
+- **SASS Linter Gate (`benchmarks/verify_sass.py`):** **`70 / 70 PASS`** across all Phase 1–4 kernels (`36` Phase 4 instantiations: `volta_flash_attn_fwd_kernel`, `volta_flash_attn_bwd_dq_kernel`, `volta_flash_attn_bwd_dkv_kernel` across `D ∈ {64, 96, 128}`, `BF16`/`FP16`, causal/non-causal; `HMMA.884` in loop, `LDL=0`, `STL=0`, `loop_HFMA2/HMUL2/HADD2=0`).
+- **Shared Memory Budget (`ptxas`):** Forward `18.0–34.0 KB`, Backward `dQ` `27.0–42.5 KB`, Backward `dK/dV` `27.3–34.3 KB` (all `<= 48 KB` per CTA for 2 CTAs/SM occupancy on `sm_70`).
+- **Correctness, Outlier, Autograd & Integration Suite (`pytest -v tests/test_04_flash_attn.py tests/test_03_nvfp4.py tests/test_02_fp8.py tests/test_01_virtual_bf16.py`):** **`219 / 219 PASSED`** in `16.94s` (`75` Phase 4 tests + `144` Phase 1–3 regression tests):
+  - Forward parity (`BF16` & `FP16`, `head_dim ∈ {64, 96, 128}`, causal & non-causal, `seqlen ∈ {127, 512, 2048, 4096, 8192}`, cross-attention `Sq != Skv`, `[B, S, H, D].transpose(1, 2)` strides, GQA/MQA `32:8` and `8:1`).
+  - BF16 extreme outlier test (`max|Q|=500.0`, `max|K|=500.0` where naive FP16 `Q@K^T` overflows to `Inf`/`NaN`): **0 NaNs, 0 Infs**, `cos_sim >= 0.999` vs FP32 reference.
+  - Recomputation backward gradcheck (`dQ`, `dK`, `dV` vs FP32 reference across `D ∈ {64, 96, 128}`, causal/non-causal, unaligned `seqlen=127`, GQA, and `1e-12` small BF16 gradients with zero underflow).
+  - `cuda:2` (RTX 3070 `sm_86`) mixed-GPU passthrough safety (`sdpa_calls=0`, `fallback_calls=0`), `VOLTA_NATIVE_STRICT=1` / `VOLTA_NATIVE_DISABLE=1` enforcement, and zero-edit `.pth` subprocess `torch.profiler` verification.
+
+### 2. SDPA Latency, Throughput & Peak VRAM (`benchmarks/bench_sdpa.py`, `D=128`)
+
+| Dtype | Causal | Shape (`B×H×S×D`) | `volta-native` Latency | `volta-native` TFLOPS | PyTorch `MATH` Latency | Speedup | `volta-native` Peak VRAM | PyTorch `MATH` Peak VRAM | VRAM Reduction |
+| --- | :---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `BF16` | `False` | `1×16×1024×128` | `0.63 ms` | `13.6 TF` | `1.60 ms` | `2.54×` | `16.1 MB` | `196.1 MB` | **`91.8%`** |
+| `BF16` | `False` | `1×16×2048×128` | `2.32 ms` | `14.8 TF` | `5.41 ms` | `2.33×` | `40.2 MB` | `672.2 MB` | **`94.0%`** |
+| `BF16` | `False` | `1×16×4096×128` | `7.11 ms` | `19.3 TF` | `20.06 ms` | `2.82×` | `72.4 MB` | `2488.2 MB` | **`97.1%`** |
+| `BF16` | `False` | `1×16×8192×128` | `26.38 ms` | `20.8 TF` | `90.17 ms` | **`3.42×`** | `136.6 MB` | `9576.3 MB` | **`98.6%`** |
+| `BF16` | `False` | `1×4×16384×128` | `29.00 ms` | `19.0 TF` | `102.55 ms` | **`3.54×`** | `72.4 MB` | `9400.2 MB` | **`99.2%`** |
+| `BF16` | `False` | `1×16×16384×128` | `108.76 ms` | `20.2 TF` | `OOM` | `N/A (OOM)` | `265.1 MB` | `OOM` | `N/A` |
+| `BF16` | `True` | `1×16×1024×128` | `0.44 ms` | `9.8 TF` | `1.78 ms` | **`4.07×`** | `24.2 MB` | `200.1 MB` | **`87.9%`** |
+| `BF16` | `True` | `1×16×2048×128` | `1.14 ms` | `15.1 TF` | `6.31 ms` | **`5.54×`** | `40.2 MB` | `688.2 MB` | **`94.2%`** |
+| `BF16` | `True` | `1×16×4096×128` | `3.69 ms` | `18.6 TF` | `24.09 ms` | **`6.53×`** | `72.4 MB` | `2552.2 MB` | **`97.2%`** |
+| `BF16` | `True` | `1×16×8192×128` | `13.11 ms` | `21.0 TF` | `106.34 ms` | **`8.11×`** | `136.6 MB` | `9832.3 MB` | **`98.6%`** |
+| `BF16` | `True` | `1×4×16384×128` | `15.26 ms` | `18.0 TF` | `123.02 ms` | **`8.06×`** | `72.4 MB` | `10424.2 MB` | **`99.3%`** |
+| `BF16` | `True` | `1×16×16384×128` | `48.94 ms` | `22.5 TF` | `OOM` | `N/A (OOM)` | `265.1 MB` | `OOM` | `N/A` |
+| `FP16` | `False` | `1×16×1024×128` | `0.31 ms` | `27.8 TF` | `1.58 ms` | **`5.11×`** | `24.2 MB` | `196.1 MB` | **`87.7%`** |
+| `FP16` | `False` | `1×16×2048×128` | `1.07 ms` | `32.2 TF` | `5.25 ms` | **`4.92×`** | `40.2 MB` | `672.2 MB` | **`94.0%`** |
+| `FP16` | `False` | `1×16×4096×128` | `3.58 ms` | `38.3 TF` | `20.30 ms` | **`5.66×`** | `72.4 MB` | `2488.2 MB` | **`97.1%`** |
+| `FP16` | `False` | `1×16×8192×128` | `13.23 ms` | `41.5 TF` | `89.36 ms` | **`6.75×`** | `136.6 MB` | `9576.3 MB` | **`98.6%`** |
+| `FP16` | `False` | `1×4×16384×128` | `14.08 ms` | `39.0 TF` | `102.72 ms` | **`7.29×`** | `72.4 MB` | `9400.2 MB` | **`99.2%`** |
+| `FP16` | `False` | `1×16×16384×128` | `52.41 ms` | `42.0 TF` | `OOM` | `N/A (OOM)` | `265.1 MB` | `OOM` | `N/A` |
+| `FP16` | `True` | `1×16×1024×128` | `0.23 ms` | `18.7 TF` | `1.79 ms` | **`7.79×`** | `24.2 MB` | `200.1 MB` | **`87.9%`** |
+| `FP16` | `True` | `1×16×2048×128` | `0.61 ms` | `28.2 TF` | `6.32 ms` | **`10.37×`** | `40.2 MB` | `688.2 MB` | **`94.2%`** |
+| `FP16` | `True` | `1×16×4096×128` | `1.98 ms` | `34.7 TF` | `24.16 ms` | **`12.18×`** | `72.4 MB` | `2552.2 MB` | **`97.2%`** |
+| `FP16` | `True` | `1×16×8192×128` | `7.14 ms` | `38.5 TF` | `105.97 ms` | **`14.85×`** | `136.6 MB` | `9832.3 MB` | **`98.6%`** |
+| `FP16` | `True` | `1×4×16384×128` | `7.61 ms` | `36.1 TF` | `121.75 ms` | **`16.00×`** | `72.4 MB` | `10424.2 MB` | **`99.3%`** |
+| `FP16` | `True` | `1×16×16384×128` | `27.14 ms` | `40.5 TF` | `OOM` | `N/A (OOM)` | `265.1 MB` | `OOM` | `N/A` |
+
+> [!NOTE]
+> **3-Iteration Optimization Cap Note:** After 3 optimization iterations (`Bc=32` + separate `K`/`V` SMEM + fused `dt` `P@V` accumulation for BF16 `D=128`), `FP16` achieves **`5.66×–16.00×`** (`34.7–42.0 TF`) and `BF16` achieves **`3.42×–8.11×`** at `S=8192–16384` and **`6.53×`** (`causal=True`) at `S=4096`, while `BF16 causal=False` at `S=4096` reaches **`2.82×`** (`7.11 ms` vs `20.06 ms`, due to per-tile `E_max` reduction barriers and `bf16x2_to_shifted_fp16x2` ALU conversion). Peak VRAM is reduced by **`87.7%–99.3%`** across all configurations (and `1×16×16384×128` runs in `265.1 MB` where PyTorch `MATH` OOMs on 16 GB V100).

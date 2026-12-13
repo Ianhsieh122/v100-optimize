@@ -91,6 +91,7 @@ ext_modules = [
             "csrc/kernels/fp8_quant.cu",
             "csrc/kernels/nvfp4_gemm.cu",
             "csrc/kernels/nvfp4_quant.cu",
+            "csrc/kernels/volta_flash_attn.cu",
         ],
         include_dirs=[
             str(ROOT / "csrc"),

@@ -15,6 +15,7 @@ def ZeroFallbackGuard(
     expect_bf16_ops: bool = False,
     expect_fp8_ops: bool = False,
     expect_nvfp4_ops: bool = False,
+    expect_sdpa_ops: bool = False,
 ):
     """Assert zero fallback_calls occurred during the guarded block."""
     volta_native.reset_stats()
@@ -32,3 +33,6 @@ def ZeroFallbackGuard(
     if expect_nvfp4_ops:
         if stats["nvfp4_mm_calls"] == 0:
             raise ZeroFallbackError(f"Expected >= 1 volta_native NVFP4 GEMM call, got 0: {stats}")
+    if expect_sdpa_ops:
+        if stats["sdpa_calls"] == 0:
+            raise ZeroFallbackError(f"Expected >= 1 volta_native SDPA call, got 0: {stats}")
