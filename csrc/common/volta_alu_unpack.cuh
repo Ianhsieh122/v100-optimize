@@ -166,31 +166,114 @@ __device__ __forceinline__ float e2m1_nibble_to_f32_x4(uint32_t nib) {
     return __uint_as_float(sign | f_bits);
 }
 
-// Unpack 8 packed E2M1 elements (1 uint32_t word = 4 bytes) + pre-scaled float s -> 8 scaled FP16 (uint4).
+// ============================================================================
+// Zero-F2F / Zero-FMUL Pure-INT32 PRMT-LUT NVFP4 (E2M1 x E4M3FN -> FP16)
+// ============================================================================
+// Every finite E2M1 x E4M3FN product lies in [2^-10, 2688.0] with <= 5 mantissa
+// bits, so all 4,064 finite pairs are 100% bit-exact normal FP16 numbers.
+// Build an 8-entry signed FP16 magnitude LUT split into (lo_03, lo_47, hi_03, hi_47)
+// once per 16-element block (~13 INT32 ops), then unpack 4 elements at a time via
+// PRMT (byte_perm) + IMAD sign expansion (11 INT32 ops / 4 elems = 2.75 ops/elem).
+struct Nvfp4ScaleLut {
+    uint32_t lo_03;
+    uint32_t lo_47;
+    uint32_t hi_03;
+    uint32_t hi_47;
+};
+
+__device__ __forceinline__ Nvfp4ScaleLut nvfp4_build_scale_lut(uint32_t scale_e4m3_byte) {
+    uint32_t mag     = scale_e4m3_byte & 0x7Fu;
+    uint32_t b1_norm = (mag << 7) + 0x2000u;
+    uint32_t b1_sub  = (__byte_perm(0x1E1C1800u, 0x23222120u, mag) & 0xFFu) << 8;
+    uint32_t b1      = (mag >= 8u) ? b1_norm : b1_sub;
+    uint32_t m_eff   = (b1 >> 7) & 7u;
+    uint32_t d       = (0x12345420u >> (m_eff << 2)) & 0xFu;
+    uint32_t b15     = b1 + 0x0200u + (d << 5);
+    uint32_t sgn_bit = (scale_e4m3_byte & 0x80u) << 8;
+    b1  |= sgn_bit;
+    b15 |= sgn_bit;
+    uint32_t nz_mask = (mag != 0u) ? 0xFFFFFFFFu : 0u;
+    Nvfp4ScaleLut lut;
+    lut.lo_03 = __byte_perm(b1, b15, 0x4002u);
+    lut.lo_47 = __byte_perm(b1, b15, 0x4040u);
+    lut.hi_03 = (__byte_perm(b1, b15, 0x5112u) - 0x00000400u) & nz_mask;
+    lut.hi_47 = (__byte_perm(b1, b15, 0x5151u) + 0x08080404u) & nz_mask;
+    return lut;
+}
+
+// Unpack 8 packed E2M1 elements (1 uint32_t word = 4 bytes) using prebuilt scale LUT -> 8 scaled FP16 (uint4).
+// Pure INT32 ALU + PRMT: 18 instructions for 8 elements (2.25 ops/elem), zero F2F/FMUL/HMUL2/IMAD.
 template <bool HI_FIRST>
-__device__ __forceinline__ uint4 nvfp4_u1_to_scaled_fp16_u4(uint32_t word, float s) {
-    uint32_t p[4];
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        uint32_t n0 = HI_FIRST ? ((word >> (i * 8 + 4)) & 0xFu) : ((word >> (i * 8)) & 0xFu);
-        uint32_t n1 = HI_FIRST ? ((word >> (i * 8)) & 0xFu) : ((word >> (i * 8 + 4)) & 0xFu);
-        float f0 = e2m1_nibble_to_f32_x4(n0) * s;
-        float f1 = e2m1_nibble_to_f32_x4(n1) * s;
-        __half2 h2 = __floats2half2_rn(f0, f1);
-        p[i] = *reinterpret_cast<const uint32_t*>(&h2);
+__device__ __forceinline__ uint4 nvfp4_u1_to_scaled_fp16_u4_lut(uint32_t word, const Nvfp4ScaleLut& lut) {
+    uint32_t s_hi = word & 0x80808080u;
+    uint32_t s_lo = (word << 4) & 0x80808080u;
+    uint32_t sgn0 = __byte_perm(s_lo, s_hi, 0x5140u);
+    uint32_t sgn1 = __byte_perm(s_lo, s_hi, 0x7362u);
+
+    uint32_t sel0  = word & 0x7777u;
+    uint32_t lo4_0 = __byte_perm(lut.lo_03, lut.lo_47, sel0);
+    uint32_t hi4_0 = __byte_perm(lut.hi_03, lut.hi_47, sel0) ^ sgn0;
+
+    uint32_t sel1  = (word >> 16) & 0x7777u;
+    uint32_t lo4_1 = __byte_perm(lut.lo_03, lut.lo_47, sel1);
+    uint32_t hi4_1 = __byte_perm(lut.hi_03, lut.hi_47, sel1) ^ sgn1;
+
+    uint32_t h01, h23, h45, h67;
+    if constexpr (HI_FIRST) {
+        h01 = __byte_perm(lo4_0, hi4_0, 0x4051u);
+        h23 = __byte_perm(lo4_0, hi4_0, 0x6273u);
+        h45 = __byte_perm(lo4_1, hi4_1, 0x4051u);
+        h67 = __byte_perm(lo4_1, hi4_1, 0x6273u);
+    } else {
+        h01 = __byte_perm(lo4_0, hi4_0, 0x5140u);
+        h23 = __byte_perm(lo4_0, hi4_0, 0x7362u);
+        h45 = __byte_perm(lo4_1, hi4_1, 0x5140u);
+        h67 = __byte_perm(lo4_1, hi4_1, 0x7362u);
     }
-    return make_uint4(p[0], p[1], p[2], p[3]);
+    return make_uint4(h01, h23, h45, h67);
 }
 
 // Unpack 16 packed E2M1 elements (uint2 = 8 bytes) + 1 E4M3FN scale -> 16 exact scaled FP16 (2 x uint4).
-// Zero HMUL2/HFMA2/HADD2; scaling runs on FP32 FMA pipe, conversion via F2F.F16.F32.
+// Pure INT32 ALU + PRMT: zero HMUL2/HFMA2/HADD2, zero F2F.F16.F32, zero I2F, zero FMUL.
 template <bool HI_FIRST>
 __device__ __forceinline__ void nvfp4_u2_to_scaled_fp16_u4x2(
     uint2 packed, uint32_t scale_e4m3_byte, uint4& out0, uint4& out1
 ) {
-    float s = e4m3_to_f32_x025(scale_e4m3_byte);
-    out0 = nvfp4_u1_to_scaled_fp16_u4<HI_FIRST>(packed.x, s);
-    out1 = nvfp4_u1_to_scaled_fp16_u4<HI_FIRST>(packed.y, s);
+    Nvfp4ScaleLut lut = nvfp4_build_scale_lut(scale_e4m3_byte);
+    out0 = nvfp4_u1_to_scaled_fp16_u4_lut<HI_FIRST>(packed.x, lut);
+    out1 = nvfp4_u1_to_scaled_fp16_u4_lut<HI_FIRST>(packed.y, lut);
+}
+
+// 2^-7 shifted NVFP4 scale LUT for overflow-safe HMMA.884.F16.F16 accumulation:
+// Maps every normal E4M3FN scale (mag in [8..126], i.e. [2^-6, 448.0]) x E2M1 -> 2^-7 * exact_val
+// in [2^-14, 21.0] (all normal FP16, 22x headroom below FP16 overflow even at K=17408).
+// Epilogue compensates by multiplying global_scale by 2^14 = 16384.0f.
+__device__ __forceinline__ Nvfp4ScaleLut nvfp4_build_scale_lut_div128(uint32_t scale_e4m3_byte) {
+    uint32_t mag     = scale_e4m3_byte & 0x7Fu;
+    uint32_t b1_norm = (mag << 7) + 0x0400u;
+    uint32_t b1      = (mag >= 8u) ? b1_norm : 0u;
+    uint32_t m_eff   = (b1 >> 7) & 7u;
+    uint32_t d       = (0x12345420u >> (m_eff << 2)) & 0xFu;
+    uint32_t b15     = b1 + 0x0200u + (d << 5);
+    uint32_t sgn_bit = (scale_e4m3_byte & 0x80u) << 8;
+    b1  |= sgn_bit;
+    b15 |= sgn_bit;
+    uint32_t nz_mask = (mag >= 8u) ? 0xFFFFFFFFu : 0u;
+    Nvfp4ScaleLut lut;
+    lut.lo_03 = __byte_perm(b1, b15, 0x4002u);
+    lut.lo_47 = __byte_perm(b1, b15, 0x4040u);
+    lut.hi_03 = (__byte_perm(b1, b15, 0x5112u) - 0x00000400u) & nz_mask;
+    lut.hi_47 = (__byte_perm(b1, b15, 0x5151u) + 0x08080404u) & nz_mask;
+    return lut;
+}
+
+template <bool HI_FIRST>
+__device__ __forceinline__ void nvfp4_u2_to_scaled_fp16_u4x2_div128(
+    uint2 packed, uint32_t scale_e4m3_byte, uint4& out0, uint4& out1
+) {
+    Nvfp4ScaleLut lut = nvfp4_build_scale_lut_div128(scale_e4m3_byte);
+    out0 = nvfp4_u1_to_scaled_fp16_u4_lut<HI_FIRST>(packed.x, lut);
+    out1 = nvfp4_u1_to_scaled_fp16_u4_lut<HI_FIRST>(packed.y, lut);
 }
 
 // Branchless IEEE-754 RNE quantization to E2M1 matching comfy_kitchen._f32_to_floatx_unpacked(x, 2, 1).

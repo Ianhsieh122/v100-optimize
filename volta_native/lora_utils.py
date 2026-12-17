@@ -28,6 +28,32 @@ def _eager_dequantize_fp8(qdata: torch.Tensor, scale: torch.Tensor, out_dtype: t
     return (qdata.float() * scale.float()).to(out_dtype)
 
 
+def _try_import_ck_tensors():
+    try:
+        from comfy_kitchen.tensor.base import QuantizedTensor
+        from comfy_kitchen.tensor.fp8 import TensorCoreFP8Layout
+        from comfy_kitchen.tensor.nvfp4 import TensorCoreNVFP4Layout
+
+        return QuantizedTensor, TensorCoreFP8Layout, TensorCoreNVFP4Layout
+    except ImportError:
+        return None, None, None
+
+
+def _fit_bias_to_n(
+    bias: Optional[torch.Tensor],
+    pad_n: int,
+    device: torch.device,
+) -> Optional[torch.Tensor]:
+    """Return a 1D bias of length pad_n for fused NVFP4 epilogue, or None if not fusable."""
+    if bias is None or bias.dim() != 1 or bias.device != device:
+        return None
+    if bias.numel() == pad_n:
+        return bias
+    if bias.numel() < pad_n:
+        return F.pad(bias, (0, pad_n - bias.numel()))
+    return None
+
+
 def _eager_dequantize_nvfp4(
     qdata: torch.Tensor,
     scale: torch.Tensor,
@@ -36,7 +62,13 @@ def _eager_dequantize_nvfp4(
     orig_out: int,
     orig_in: int,
 ) -> torch.Tensor:
-    from comfy_kitchen.backends import eager as ck_eager
+    try:
+        from comfy_kitchen.backends import eager as ck_eager
+    except ImportError as exc:
+        raise ImportError(
+            "Eager (non-sm_70 / CPU) NVFP4 dequantization requires 'comfy-kitchen'. "
+            "Install it with: pip install 'volta-native[comfy]'"
+        ) from exc
 
     w = ck_eager.dequantize_nvfp4(qdata, scale, block_scale, out_dtype, True)
     return w[:orig_out, :orig_in]
@@ -83,12 +115,22 @@ class _FrozenFP8LinearFn(torch.autograd.Function):
 
         if ctx.needs_input_grad[0]:
             if _is_volta_active(grad_out):
-                w_bf = torch.ops.volta_native.dequantize_per_tensor_fp8(
-                    weight_qdata, weight_scale, torch.bfloat16
+                # Zero-copy FP8 backward: compute dX directly against frozen FP8 weight (no 2x BF16 weight copy!)
+                amax = torch.amax(grad_out.abs()).float()
+                scale_g = (amax / _FP8_E4M3_MAX).clamp(min=1e-30)
+                grad_q = torch.ops.volta_native.quantize_per_tensor_fp8(
+                    grad_out, scale_g, torch.float8_e4m3fn
+                )
+                grad_x = torch._scaled_mm(
+                    grad_q,
+                    weight_qdata,
+                    scale_g,
+                    weight_scale,
+                    out_dtype=torch.bfloat16,
                 )
             else:
                 w_bf = _eager_dequantize_fp8(weight_qdata, weight_scale, torch.bfloat16)
-            grad_x = torch.mm(grad_out.to(torch.bfloat16), w_bf)
+                grad_x = torch.mm(grad_out.to(torch.bfloat16), w_bf)
 
         if ctx.has_bias and ctx.needs_input_grad[3]:
             grad_bias = grad_out.sum(dim=0).to(ctx.bias_dtype)
@@ -117,6 +159,8 @@ class _FrozenNVFP4LinearFn(torch.autograd.Function):
             qa, bsa = torch.ops.volta_native.quantize_nvfp4(
                 x_2d, scale_a, 0.0, pad_16x, True
             )
+            pad_out = weight_qdata.shape[0]
+            fused_bias = _fit_bias_to_n(bias, pad_out, x_2d.device)
             out = torch.ops.volta_native.nvfp4_gemm(
                 qa,
                 weight_qdata,
@@ -124,13 +168,15 @@ class _FrozenNVFP4LinearFn(torch.autograd.Function):
                 weight_scale,
                 bsa,
                 weight_block_scale,
-                bias,
+                fused_bias,
                 torch.bfloat16,
                 None,
                 True,
             )
             if out.shape[0] != M or out.shape[1] != orig_out:
                 out = out[:M, :orig_out]
+            if bias is not None and fused_bias is None:
+                out = out + bias
         else:
             w_bf = _eager_dequantize_nvfp4(
                 weight_qdata, weight_scale, weight_block_scale, torch.bfloat16, orig_out, orig_in
@@ -152,13 +198,15 @@ class _FrozenNVFP4LinearFn(torch.autograd.Function):
 
         if ctx.needs_input_grad[0]:
             if _is_volta_active(grad_out):
-                w_bf = torch.ops.volta_native.dequantize_nvfp4(
+                # Zero-copy NVFP4 backward: tiled on-the-fly SMEM dequant (no 3.6x BF16 weight copy!)
+                grad_x = torch.ops.volta_native.nvfp4_bwd_dx(
+                    grad_out.to(torch.bfloat16),
                     weight_qdata,
                     weight_scale,
                     weight_block_scale,
-                    torch.bfloat16,
+                    ctx.orig_in,
                     True,
-                )[: ctx.orig_out, : ctx.orig_in]
+                )
             else:
                 w_bf = _eager_dequantize_nvfp4(
                     weight_qdata,
@@ -168,7 +216,7 @@ class _FrozenNVFP4LinearFn(torch.autograd.Function):
                     ctx.orig_out,
                     ctx.orig_in,
                 )
-            grad_x = torch.mm(grad_out.to(torch.bfloat16), w_bf)
+                grad_x = torch.mm(grad_out.to(torch.bfloat16), w_bf)
 
         if ctx.has_bias and ctx.needs_input_grad[4]:
             grad_bias = grad_out.sum(dim=0).to(ctx.bias_dtype)
@@ -265,11 +313,9 @@ class VoltaLoRALinear(nn.Module):
         bias: Optional[torch.Tensor] = None,
     ) -> None:
         """Quantize and store a dense [out_features, in_features] weight or QuantizedTensor."""
-        from comfy_kitchen.tensor.base import QuantizedTensor
-        from comfy_kitchen.tensor.fp8 import TensorCoreFP8Layout
-        from comfy_kitchen.tensor.nvfp4 import TensorCoreNVFP4Layout
+        QuantizedTensor, TensorCoreFP8Layout, TensorCoreNVFP4Layout = _try_import_ck_tensors()
 
-        if isinstance(weight, QuantizedTensor):
+        if QuantizedTensor is not None and isinstance(weight, QuantizedTensor):
             if self.quant_mode == "fp8" and weight._layout_cls == "TensorCoreFP8Layout":
                 qd, sc = TensorCoreFP8Layout.get_plain_tensors(weight)
                 self.weight_qdata = qd.detach().clone()
@@ -311,7 +357,13 @@ class VoltaLoRALinear(nn.Module):
                         w, scale, 0.0, pad_16x, True
                     )
                 else:
-                    from comfy_kitchen.backends import eager as ck_eager
+                    try:
+                        from comfy_kitchen.backends import eager as ck_eager
+                    except ImportError as exc:
+                        raise ImportError(
+                            "Eager (non-sm_70 / CPU) NVFP4 quantization requires 'comfy-kitchen'. "
+                            "Install it with: pip install 'volta-native[comfy]'"
+                        ) from exc
 
                     qd, bsc = ck_eager.quantize_nvfp4(w, scale, 0.0, pad_16x, True)
                 self.weight_qdata = qd

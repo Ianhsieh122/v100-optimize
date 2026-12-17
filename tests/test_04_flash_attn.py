@@ -311,3 +311,72 @@ print("ZERO_EDIT_SDPA_OK")
     env["VOLTA_NATIVE_STRICT"] = "1"
     out = subprocess.check_output([sys.executable, "-c", script], env=env, text=True)
     assert "ZERO_EDIT_SDPA_OK" in out
+
+
+@pytest.mark.parametrize("head_dim", [64, 96, 128])
+@pytest.mark.parametrize("is_causal", [False, True])
+def test_bwd_bf16_deterministic(v100_device, head_dim, is_causal):
+    """C1 regression: BF16 FlashAttention backward must be bitwise deterministic across repeated runs."""
+    torch.manual_seed(1101)
+    B, H, S = 2, 4, 256
+    q = torch.randn(B, H, S, head_dim, device=v100_device, dtype=torch.bfloat16)
+    k = torch.randn(B, H, S, head_dim, device=v100_device, dtype=torch.bfloat16)
+    v = torch.randn(B, H, S, head_dim, device=v100_device, dtype=torch.bfloat16)
+    grad_out = torch.randn(B, H, S, head_dim, device=v100_device, dtype=torch.bfloat16)
+    out, lse = torch.ops.volta_native.flash_attn_fwd(q, k, v, is_causal, None)
+
+    dq0, dk0, dv0 = torch.ops.volta_native.flash_attn_bwd(
+        grad_out, q, k, v, out, lse, is_causal, None
+    )
+    assert torch.isfinite(dq0).all() and torch.isfinite(dk0).all() and torch.isfinite(dv0).all()
+    for _ in range(19):
+        dq, dk, dv = torch.ops.volta_native.flash_attn_bwd(
+            grad_out, q, k, v, out, lse, is_causal, None
+        )
+        assert torch.equal(dq, dq0), f"Non-deterministic dQ (D={head_dim}, causal={is_causal})"
+        assert torch.equal(dk, dk0), f"Non-deterministic dK (D={head_dim}, causal={is_causal})"
+        assert torch.equal(dv, dv0), f"Non-deterministic dV (D={head_dim}, causal={is_causal})"
+
+
+def test_misaligned_head_and_batch_stride(v100_device):
+    """C4 regression: 4D views with stride(0)%8!=0 or stride(1)%8!=0 must not fault with misaligned uint4."""
+    torch.manual_seed(1102)
+    B, H, S, D = 2, 3, 64, 64
+    # Construct storage where stride(3)=1, stride(2)=64 (%8==0), but stride(1) and stride(0) are NOT multiples of 8.
+    head_stride = S * D + 2  # % 8 == 2 (4 bytes, not 16-byte aligned)
+    batch_stride = H * head_stride + 2
+    total = B * batch_stride + 16
+    buf_q = torch.randn(total, device=v100_device, dtype=torch.bfloat16)
+    buf_k = torch.randn(total, device=v100_device, dtype=torch.bfloat16)
+    buf_v = torch.randn(total, device=v100_device, dtype=torch.bfloat16)
+    stride = (batch_stride, head_stride, D, 1)
+    q = buf_q.as_strided((B, H, S, D), stride).requires_grad_(True)
+    k = buf_k.as_strided((B, H, S, D), stride).requires_grad_(True)
+    v = buf_v.as_strided((B, H, S, D), stride).requires_grad_(True)
+
+    ref = _fp32_sdpa_ref(q.detach(), k.detach(), v.detach(), is_causal=False)
+    with ZeroFallbackGuard(expect_sdpa_ops=True):
+        out = F.scaled_dot_product_attention(q, k, v, is_causal=False)
+        out.sum().backward()
+    torch.cuda.synchronize(v100_device)
+    assert torch.isfinite(out).all()
+    assert cosine_sim(out, ref) >= 0.999
+    assert q.grad is not None and torch.isfinite(q.grad).all()
+
+
+def test_bwd_rejects_bad_D_and_mismatches(v100_device):
+    """G4 regression: flash_attn_bwd must validate D, shapes, dtypes, and lse instead of returning garbage."""
+    B, H, S = 1, 2, 64
+    q_bad_d = torch.randn(B, H, S, 80, device=v100_device, dtype=torch.bfloat16)
+    lse = torch.zeros(B, H, S, device=v100_device, dtype=torch.float32)
+    with pytest.raises(RuntimeError, match="head_dim"):
+        torch.ops.volta_native.flash_attn_bwd(q_bad_d, q_bad_d, q_bad_d, q_bad_d, q_bad_d, lse, False, None)
+
+    q = torch.randn(B, H, S, 64, device=v100_device, dtype=torch.bfloat16)
+    grad_fp16 = torch.randn(B, H, S, 64, device=v100_device, dtype=torch.float16)
+    with pytest.raises(RuntimeError, match="dtype mismatch"):
+        torch.ops.volta_native.flash_attn_bwd(grad_fp16, q, q, q, q, lse, False, None)
+
+    bad_lse = torch.zeros(B, H, S + 1, device=v100_device, dtype=torch.float32)
+    with pytest.raises(RuntimeError, match="lse shape mismatch"):
+        torch.ops.volta_native.flash_attn_bwd(q, q, q, q, q, bad_lse, False, None)

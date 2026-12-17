@@ -364,3 +364,106 @@ print("ZERO_EDIT_NVFP4_OK")
     env["VOLTA_NATIVE_STRICT"] = "1"
     out = subprocess.check_output([sys.executable, "-c", script], env=env, text=True)
     assert "ZERO_EDIT_NVFP4_OK" in out
+
+
+@pytest.mark.parametrize("num_blocks", [1, 3, 17, 257])
+def test_hadamard_odd_blocks(v100_device, num_blocks):
+    """C2 regression: odd total_blocks leaves half a warp inactive; must not hit warp-sync UB."""
+    torch.manual_seed(301 + num_blocks)
+    x = torch.randn(num_blocks, 16, device=v100_device, dtype=torch.float32)
+    signs = torch.where(torch.randn(16, device=v100_device) >= 0, 1.0, -1.0)
+    out = torch.ops.volta_native.hadamard_transform_16(x, signs)
+    torch.cuda.synchronize(v100_device)
+
+    # Build exact 16x16 Sylvester-Hadamard matrix / 4
+    H = torch.tensor([[1.0]], device=v100_device)
+    for _ in range(4):
+        H = torch.cat([torch.cat([H, H], dim=1), torch.cat([H, -H], dim=1)], dim=0)
+    ref = ((x * signs) @ H.t()) * 0.25
+    assert torch.isfinite(out).all()
+    assert (out - ref).abs().max().item() < 1e-5
+
+
+def test_nvfp4_splitk_multistream(v100_device):
+    """C3 regression: concurrent narrow-M split-K NVFP4 GEMMs on separate streams must not race."""
+    torch.manual_seed(302)
+    M, N, K = 8, 4096, 4096
+    a1 = torch.randn(M, K, device=v100_device, dtype=torch.bfloat16)
+    b1 = torch.randn(N, K, device=v100_device, dtype=torch.bfloat16)
+    a2 = torch.randn(M, K, device=v100_device, dtype=torch.bfloat16) * 2.0
+    b2 = torch.randn(N, K, device=v100_device, dtype=torch.bfloat16) * -1.5
+
+    sa1 = (a1.abs().amax().float() / (448.0 * 6.0)).clamp(min=1e-6)
+    sb1 = (b1.abs().amax().float() / (448.0 * 6.0)).clamp(min=1e-6)
+    sa2 = (a2.abs().amax().float() / (448.0 * 6.0)).clamp(min=1e-6)
+    sb2 = (b2.abs().amax().float() / (448.0 * 6.0)).clamp(min=1e-6)
+
+    qa1, bsa1 = torch.ops.volta_native.quantize_nvfp4(a1, sa1, 0.0, False, True)
+    qb1, bsb1 = torch.ops.volta_native.quantize_nvfp4(b1, sb1, 0.0, False, True)
+    qa2, bsa2 = torch.ops.volta_native.quantize_nvfp4(a2, sa2, 0.0, False, True)
+    qb2, bsb2 = torch.ops.volta_native.quantize_nvfp4(b2, sb2, 0.0, False, True)
+
+    ref1 = torch.ops.volta_native.nvfp4_gemm(qa1, qb1, sa1, sb1, bsa1, bsb1, None, torch.float32, None, True)
+    ref2 = torch.ops.volta_native.nvfp4_gemm(qa2, qb2, sa2, sb2, bsa2, bsb2, None, torch.float32, None, True)
+    torch.cuda.synchronize(v100_device)
+
+    s1 = torch.cuda.Stream(device=v100_device)
+    s2 = torch.cuda.Stream(device=v100_device)
+    for _ in range(10):
+        with torch.cuda.stream(s1):
+            o1 = torch.ops.volta_native.nvfp4_gemm(qa1, qb1, sa1, sb1, bsa1, bsb1, None, torch.float32, None, True)
+        with torch.cuda.stream(s2):
+            o2 = torch.ops.volta_native.nvfp4_gemm(qa2, qb2, sa2, sb2, bsa2, bsb2, None, torch.float32, None, True)
+        torch.cuda.synchronize(v100_device)
+        assert torch.equal(o1, ref1), "Multi-stream race corrupted stream 1 output"
+        assert torch.equal(o2, ref2), "Multi-stream race corrupted stream 2 output"
+
+
+def test_scaled_mm_v2_nvfp4_bias_validation(v100_device):
+    """G4 regression: _scaled_mm_v2 NVFP4 must reject bad bias shapes (no OOB read) and keep bias for K==0."""
+    torch.manual_seed(303)
+    M, N, K = 32, 64, 64
+    a = torch.randn(M, K, device=v100_device, dtype=torch.bfloat16)
+    b = torch.randn(N, K, device=v100_device, dtype=torch.bfloat16)
+    sa = (a.abs().amax().float() / (448.0 * 6.0)).clamp(min=1e-6)
+    sb = (b.abs().amax().float() / (448.0 * 6.0)).clamp(min=1e-6)
+    qa, bsa = torch.ops.volta_native.quantize_nvfp4(a, sa, 0.0, False, True)
+    qb, bsb = torch.ops.volta_native.quantize_nvfp4(b, sb, 0.0, False, True)
+
+    bad_bias = torch.randn(N - 8, device=v100_device, dtype=torch.bfloat16)
+    volta_native.strict_mode(True)
+    try:
+        with pytest.raises(RuntimeError, match="VOLTA_NATIVE_STRICT"):
+            F.scaled_mm(
+                qa.view(torch.float4_e2m1fn_x2),
+                qb.view(torch.float4_e2m1fn_x2).t(),
+                scale_a=[bsa.view(-1), sa],
+                scale_recipe_a=[F.ScalingType.BlockWise1x16, F.ScalingType.TensorWise],
+                swizzle_a=[F.SwizzleType.SWIZZLE_32_4_4, F.SwizzleType.NO_SWIZZLE],
+                scale_b=[bsb.view(-1), sb],
+                scale_recipe_b=[F.ScalingType.BlockWise1x16, F.ScalingType.TensorWise],
+                swizzle_b=[F.SwizzleType.SWIZZLE_32_4_4, F.SwizzleType.NO_SWIZZLE],
+                bias=bad_bias,
+                output_dtype=torch.bfloat16,
+            )
+    finally:
+        volta_native.strict_mode(False)
+
+    # K == 0 with valid bias must preserve bias instead of zeroing out
+    qa0 = torch.empty(M, 0, dtype=torch.uint8, device=v100_device).view(torch.float4_e2m1fn_x2)
+    qb0 = torch.empty(N, 0, dtype=torch.uint8, device=v100_device).view(torch.float4_e2m1fn_x2)
+    bs0 = torch.empty(0, dtype=torch.float8_e4m3fn, device=v100_device)
+    bias = torch.randn(N, device=v100_device, dtype=torch.bfloat16)
+    out0 = F.scaled_mm(
+        qa0,
+        qb0.t(),
+        scale_a=[bs0, sa],
+        scale_recipe_a=[F.ScalingType.BlockWise1x16, F.ScalingType.TensorWise],
+        swizzle_a=[F.SwizzleType.SWIZZLE_32_4_4, F.SwizzleType.NO_SWIZZLE],
+        scale_b=[bs0, sb],
+        scale_recipe_b=[F.ScalingType.BlockWise1x16, F.ScalingType.TensorWise],
+        swizzle_b=[F.SwizzleType.SWIZZLE_32_4_4, F.SwizzleType.NO_SWIZZLE],
+        bias=bias,
+        output_dtype=torch.bfloat16,
+    )
+    assert torch.equal(out0, bias.unsqueeze(0).expand(M, N))

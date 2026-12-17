@@ -1,7 +1,9 @@
 #include <torch/extension.h>
 #include <ATen/ATen.h>
+#include <ATen/cuda/CUDAGraphsUtils.cuh>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
+#include <array>
 #include <iostream>
 #include <mutex>
 #include <string>
@@ -11,10 +13,100 @@
 
 namespace volta_native {
 
-// Forward declaration from virtual_bf16_gemm.cu
+namespace {
+
+// Per-(device, stream) persistent scratch workspace pool:
+// - Eliminates per-call at::empty overhead on steady streams
+// - 100% multi-stream race-free (separate buffer per cudaStream_t)
+// - Falls back to stream-captured temporary allocation during CUDA graph capture
+struct StreamScratchEntry {
+    int dev_idx = -1;
+    uintptr_t stream_id = 0;
+    at::Tensor buf;
+};
+
+std::mutex g_scratch_mutex;
+std::vector<StreamScratchEntry> g_scratch_entries;
+
+void* get_scratch_workspace(
+    int dev_idx, cudaStream_t stream, int64_t bytes,
+    const at::TensorOptions& opts, at::Tensor& capture_guard
+) {
+    if (bytes <= 0) return nullptr;
+    int64_t aligned_bytes = (bytes + 255) & ~int64_t(255);
+    if (dev_idx < 0 || dev_idx >= 32 || at::cuda::currentStreamCaptureStatus() != at::cuda::CaptureStatus::None) {
+        capture_guard = at::empty({aligned_bytes}, opts.dtype(at::kByte));
+        return capture_guard.data_ptr();
+    }
+    uintptr_t sid = reinterpret_cast<uintptr_t>(stream);
+    std::lock_guard<std::mutex> lock(g_scratch_mutex);
+    for (auto& e : g_scratch_entries) {
+        if (e.dev_idx == dev_idx && e.stream_id == sid) {
+            if (!e.buf.defined() || e.buf.numel() < aligned_bytes) {
+                int64_t alloc_bytes = std::max(aligned_bytes, int64_t(1 << 20));
+                e.buf = at::empty({alloc_bytes}, opts.dtype(at::kByte));
+            }
+            return e.buf.data_ptr();
+        }
+    }
+    int64_t alloc_bytes = std::max(aligned_bytes, int64_t(1 << 20));
+    at::Tensor buf = at::empty({alloc_bytes}, opts.dtype(at::kByte));
+    void* ptr = buf.data_ptr();
+    g_scratch_entries.push_back(StreamScratchEntry{dev_idx, sid, std::move(buf)});
+    return ptr;
+}
+
+// Version-safe, alias-proof BF16 weight-scale LRU cache (keyed by storage weak_ptr + version + layout + stream).
+struct Bf16ScaleCacheEntry {
+    int dev_idx;
+    uintptr_t stream_id;
+    const void* data_ptr;
+    int N;
+    int K;
+    int64_t sbk;
+    int64_t sbn;
+    bool is_nn;
+    c10::weak_intrusive_ptr<c10::StorageImpl> storage_ref;
+    uint32_t version;
+    uint64_t last_use;
+    at::Tensor shB;
+    at::Tensor scB;
+};
+
+constexpr size_t kMaxBf16ScaleCacheEntries = 256;
+std::mutex g_bf16_scale_mutex;
+std::vector<Bf16ScaleCacheEntry> g_bf16_scale_cache;
+uint64_t g_bf16_scale_tick = 0;
+
+void clear_scratch_workspaces_op() {
+    {
+        std::lock_guard<std::mutex> lock(g_scratch_mutex);
+        g_scratch_entries.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_bf16_scale_mutex);
+        g_bf16_scale_cache.clear();
+    }
+}
+
+}  // namespace
+
+// Forward declarations from virtual_bf16_gemm.cu
+void compute_bf16_b_scales_raw(
+    const uint16_t* B,
+    int N, int K,
+    int64_t sbk, int64_t sbn,
+    bool is_nn,
+    uint32_t* out_shB,
+    float* out_scB,
+    uint32_t* tmp_col_emax,
+    cudaStream_t stream
+);
+
 void launch_virtual_bf16_gemm_raw(
     const uint16_t* A, const uint16_t* B, const uint16_t* bias_ptr, uint16_t* C,
     void* workspace_ptr,
+    const uint32_t* cached_shB, const float* cached_scB,
     int M, int N, int K, int batch,
     int64_t sam, int64_t sak, int64_t sab,
     int64_t sbk, int64_t sbn, int64_t sbb,
@@ -34,6 +126,7 @@ void launch_fp8_gemm_raw(
     int64_t stride_sa_m, int64_t stride_sa_k,
     int64_t stride_sb_k, int64_t stride_sb_n,
     const void* bias_ptr, int bias_dtype,
+    const float* scale_result,
     void* C, int out_dtype,
     int M, int N, int K,
     int64_t sam, int64_t sak,
@@ -66,6 +159,18 @@ void launch_nvfp4_gemm_raw(
     int M, int N, int K,
     int64_t sam, int64_t sbn, int64_t scm,
     int split_k, bool hi_first, cudaStream_t stream
+);
+
+void launch_nvfp4_bwd_dx_raw(
+    const uint16_t* G,
+    const uint8_t* W,
+    const uint8_t* block_scale_w,
+    const float* weight_scale,
+    uint16_t* dX,
+    void* workspace_ptr,
+    int M, int N, int K_orig, int K_pad,
+    int64_t stride_gm, int64_t stride_wn, int64_t stride_dxm,
+    bool hi_first, cudaStream_t stream
 );
 
 void launch_quantize_nvfp4_raw(
@@ -180,16 +285,111 @@ inline void launch_virtual_bf16_gemm(
         }
     }
 
-    at::Tensor workspace;
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream(out.device().index()).stream();
+    at::Tensor workspace_guard;
     void* workspace_ptr = nullptr;
-    if (!has_bias && !is_batched && (M % 128 == 0) && (N % 128 == 0) && (K % 32 == 0)) {
-        workspace = at::empty({(M + N) * 3}, out.options().dtype(at::kFloat));
-        workspace_ptr = workspace.data_ptr();
+    const uint32_t* cached_shB = nullptr;
+    const float* cached_scB = nullptr;
+    at::Tensor cached_shB_keepalive;
+    at::Tensor cached_scB_keepalive;
+
+    if (!is_batched && (M % 128 == 0) && (N % 128 == 0) && (K % 32 == 0)) {
+        int dev_idx = out.device().index();
+        int64_t ws_bytes = static_cast<int64_t>(M + N) * 3 * sizeof(float);
+        workspace_ptr = get_scratch_workspace(dev_idx, stream, ws_bytes, out.options(), workspace_guard);
+
+        bool ptr_ok = ((reinterpret_cast<uintptr_t>(A) & 15u) == 0)
+                   && ((reinterpret_cast<uintptr_t>(B) & 15u) == 0)
+                   && ((reinterpret_cast<uintptr_t>(C) & 15u) == 0);
+        bool is_fast_nt = ptr_ok && sak == 1 && sbk == 1 && (sam % 8 == 0) && (sbn % 8 == 0) && (scn == 1) && (scm % 8 == 0);
+        bool is_fast_nn = ptr_ok && sak == 1 && sbn == 1 && (sam % 8 == 0) && (sbk % 8 == 0) && (scn == 1) && (scm % 8 == 0);
+
+        if ((is_fast_nt || is_fast_nn)
+            && at::cuda::currentStreamCaptureStatus() == at::cuda::CaptureStatus::None
+            && mat2.has_storage()) {
+            bool is_nn = is_fast_nn;
+            uintptr_t sid = reinterpret_cast<uintptr_t>(stream);
+            c10::StorageImpl* cur_storage = mat2.storage().unsafeGetStorageImpl();
+            uint32_t cur_ver = mat2.unsafeGetTensorImpl()->version_counter().current_version();
+
+            std::lock_guard<std::mutex> lock(g_bf16_scale_mutex);
+            int hit_idx = -1;
+            int evict_idx = -1;
+            uint64_t oldest_tick = UINT64_MAX;
+            for (size_t i = 0; i < g_bf16_scale_cache.size(); ++i) {
+                auto& e = g_bf16_scale_cache[i];
+                auto sp = e.storage_ref.lock();
+                if (!sp) {
+                    evict_idx = static_cast<int>(i);
+                    continue;
+                }
+                if (e.dev_idx == dev_idx && e.stream_id == sid && e.data_ptr == B
+                    && e.N == N && e.K == K && e.sbk == sbk && e.sbn == sbn
+                    && e.is_nn == is_nn && sp.get() == cur_storage) {
+                    hit_idx = static_cast<int>(i);
+                    break;
+                }
+                if (e.last_use < oldest_tick) {
+                    oldest_tick = e.last_use;
+                    if (evict_idx < 0) evict_idx = static_cast<int>(i);
+                }
+            }
+            if (hit_idx >= 0) {
+                auto& e = g_bf16_scale_cache[hit_idx];
+                e.last_use = ++g_bf16_scale_tick;
+                if (e.version != cur_ver) {
+                    // In-place weight mutation detected -> recompute scales into existing cache slot
+                    uint32_t* tmp_col_emax = reinterpret_cast<uint32_t*>(workspace_ptr) + (M + N) * 2;
+                    compute_bf16_b_scales_raw(
+                        B, N, K, sbk, sbn, is_nn,
+                        reinterpret_cast<uint32_t*>(e.shB.data_ptr()),
+                        e.scB.data_ptr<float>(),
+                        tmp_col_emax, stream);
+                    e.version = cur_ver;
+                }
+                cached_shB_keepalive = e.shB;
+                cached_scB_keepalive = e.scB;
+                cached_shB = reinterpret_cast<const uint32_t*>(cached_shB_keepalive.data_ptr());
+                cached_scB = cached_scB_keepalive.data_ptr<float>();
+            } else {
+                at::Tensor shB_t = at::empty({N}, out.options().dtype(at::kInt));
+                at::Tensor scB_t = at::empty({N}, out.options().dtype(at::kFloat));
+                uint32_t* tmp_col_emax = reinterpret_cast<uint32_t*>(workspace_ptr) + (M + N) * 2;
+                compute_bf16_b_scales_raw(
+                    B, N, K, sbk, sbn, is_nn,
+                    reinterpret_cast<uint32_t*>(shB_t.data_ptr()),
+                    scB_t.data_ptr<float>(),
+                    tmp_col_emax, stream);
+                Bf16ScaleCacheEntry entry{
+                    dev_idx,
+                    sid,
+                    B,
+                    N,
+                    K,
+                    sbk,
+                    sbn,
+                    is_nn,
+                    mat2.storage().getWeakStorageImpl(),
+                    cur_ver,
+                    ++g_bf16_scale_tick,
+                    shB_t,
+                    scB_t,
+                };
+                if (g_bf16_scale_cache.size() < kMaxBf16ScaleCacheEntries) {
+                    g_bf16_scale_cache.push_back(std::move(entry));
+                } else if (evict_idx >= 0) {
+                    g_bf16_scale_cache[evict_idx] = std::move(entry);
+                }
+                cached_shB_keepalive = shB_t;
+                cached_scB_keepalive = scB_t;
+                cached_shB = reinterpret_cast<const uint32_t*>(cached_shB_keepalive.data_ptr());
+                cached_scB = cached_scB_keepalive.data_ptr<float>();
+            }
+        }
     }
 
-    cudaStream_t stream = c10::cuda::getCurrentCUDAStream(out.device().index()).stream();
     launch_virtual_bf16_gemm_raw(
-        A, B, bias_ptr, C, workspace_ptr, M, N, K, batch,
+        A, B, bias_ptr, C, workspace_ptr, cached_shB, cached_scB, M, N, K, batch,
         sam, sak, sab, sbk, sbn, sbb, scm, scn, scb, bsm, bsn,
         alpha, beta, has_bias, is_batched, stream);
 }
@@ -280,10 +480,12 @@ at::Tensor aten_addmm_cuda_override(
     const at::Scalar& beta,
     const at::Scalar& alpha
 ) {
-    if (should_intercept_bf16(mat1, mat2) && self.scalar_type() == at::kBFloat16) {
+    if (should_intercept_bf16(mat1, mat2) && self.is_cuda() && self.device() == mat1.device() &&
+        self.scalar_type() == at::kBFloat16) {
         return bf16_addmm_impl(self, mat1, mat2, beta, alpha);
     }
-    if (is_device_sm70(mat1.device().index()) &&
+    if (get_config().enabled.load(std::memory_order_relaxed) &&
+        mat1.is_cuda() && is_device_sm70(mat1.device().index()) &&
         (mat1.scalar_type() == at::kBFloat16 || mat2.scalar_type() == at::kBFloat16)) {
         if (get_config().strict_mode.load(std::memory_order_relaxed)) {
             TORCH_CHECK(false, "VOLTA_NATIVE_STRICT: aten::addmm BF16 attempted fallback");
@@ -358,30 +560,43 @@ inline at::Tensor fp8_gemm_impl_core(
     int K = static_cast<int>(self.size(1));
 
     at::ScalarType target_dtype = out_dtype_opt.has_value() ? *out_dtype_opt : self.scalar_type();
-    bool need_fp8_out = is_fp8_dtype(target_dtype);
-    int kernel_out_code = need_fp8_out ? 2 : fp_dtype_to_code(target_dtype);
+    int kernel_out_code = -1;
+    if (target_dtype == at::kFloat8_e4m3fn) {
+        kernel_out_code = 3;
+    } else if (target_dtype == at::kFloat8_e5m2) {
+        kernel_out_code = 4;
+    } else {
+        kernel_out_code = fp_dtype_to_code(target_dtype);
+    }
     TORCH_CHECK(kernel_out_code >= 0, "volta_native fp8_gemm: unsupported out_dtype");
 
-    at::Tensor out = need_fp8_out
-        ? at::empty({M, N}, self.options().dtype(at::kFloat))
-        : at::empty({M, N}, self.options().dtype(target_dtype));
+    // Direct target_dtype allocation (zero FP32 intermediate temporary for FP8->FP8 outputs!)
+    at::Tensor out = at::empty({M, N}, self.options().dtype(target_dtype));
 
     if (M == 0 || N == 0) {
-        return need_fp8_out ? out.to(target_dtype) : out;
+        return out;
     }
     if (K == 0) {
         if (bias_opt.has_value() && bias_opt->defined()) {
-            out.copy_(bias_opt->to(out.scalar_type()));
+            out.copy_(bias_opt->to(target_dtype));
         } else {
             out.zero_();
         }
-        return need_fp8_out ? out.to(target_dtype) : out;
+        return out;
     }
 
     at::Tensor sa = (scale_a_in.scalar_type() == at::kFloat && scale_a_in.device() == self.device())
         ? scale_a_in : scale_a_in.to(self.device(), at::kFloat);
     at::Tensor sb = (scale_b_in.scalar_type() == at::kFloat && scale_b_in.device() == self.device())
         ? scale_b_in : scale_b_in.to(self.device(), at::kFloat);
+
+    at::Tensor sr_tensor;
+    const float* scale_result_ptr = nullptr;
+    if (scale_result_opt.has_value() && scale_result_opt->defined()) {
+        sr_tensor = (scale_result_opt->scalar_type() == at::kFloat && scale_result_opt->device() == self.device())
+            ? *scale_result_opt : scale_result_opt->to(self.device(), at::kFloat);
+        scale_result_ptr = sr_tensor.data_ptr<float>();
+    }
 
     int64_t stride_sa_m = 0, stride_sa_k = 0;
     int64_t stride_sb_k = 0, stride_sb_n = 0;
@@ -420,6 +635,7 @@ inline at::Tensor fp8_gemm_impl_core(
         stride_sa_m, stride_sa_k,
         stride_sb_k, stride_sb_n,
         bias_ptr, bias_dtype_code,
+        scale_result_ptr,
         out.data_ptr(), kernel_out_code,
         M, N, K,
         self.stride(0), self.stride(1),
@@ -431,18 +647,6 @@ inline at::Tensor fp8_gemm_impl_core(
     if (get_config().log_enabled.load(std::memory_order_relaxed)) {
         std::cerr << "[volta_native] fp8_gemm (" << M << "x" << N << "x" << K
                   << ", mode=" << scale_mode << ")\n";
-    }
-
-    if (need_fp8_out) {
-        at::Tensor sr = (scale_result_opt.has_value() && scale_result_opt->defined())
-            ? scale_result_opt->to(self.device(), at::kFloat)
-            : at::ones({1}, self.options().dtype(at::kFloat));
-        at::Tensor fp8_out = at::empty({M, N}, self.options().dtype(target_dtype));
-        launch_quantize_per_tensor_fp8_raw(
-            out.data_ptr(), fp8_out.data_ptr(), sr.data_ptr<float>(),
-            static_cast<int64_t>(M) * N, 2,
-            target_dtype == at::kFloat8_e4m3fn, stream);
-        return fp8_out;
     }
     return out;
 }
@@ -577,7 +781,15 @@ at::Tensor aten_scaled_mm_v2_cuda_override(
                 get_telemetry().passthrough_non_sm70_calls.fetch_add(1, std::memory_order_relaxed);
             }
         } else {
-            bool ok = (scale_a.size() == 2 && scale_b.size() == 2
+            bool dims_ok = (self.dim() == 2 && mat2.dim() == 2
+                    && self.size(1) == mat2.size(0)
+                    && ((self.size(1) * 2) % 16 == 0));
+            bool bias_ok = (!bias.has_value() || !bias->defined())
+                    || (dims_ok && bias->is_cuda() && bias->device() == self.device()
+                        && bias->dim() == 1 && bias->size(0) == mat2.size(1)
+                        && fp_dtype_to_code(bias->scalar_type()) >= 0);
+            bool ok = (dims_ok && bias_ok
+                    && scale_a.size() == 2 && scale_b.size() == 2
                     && recipe_a.size() == 2 && recipe_b.size() == 2
                     && swizzle_a.size() == 2 && swizzle_b.size() == 2
                     && recipe_a[0] == 2 && recipe_a[1] == 0
@@ -601,10 +813,12 @@ at::Tensor aten_scaled_mm_v2_cuda_override(
                 TORCH_CHECK(out_code >= 0, "volta_native nvfp4_gemm: unsupported out_dtype");
                 at::Tensor out = at::empty({M, N}, a_c.options().dtype(target_dt));
                 if (M > 0 && N > 0 && K > 0) {
-                    at::Tensor sa = scale_a[1].to(self.device(), at::kFloat);
-                    at::Tensor sb = scale_b[1].to(self.device(), at::kFloat);
-                    at::Tensor bsa = scale_a[0].view(at::kByte).contiguous();
-                    at::Tensor bsb = scale_b[0].view(at::kByte).contiguous();
+                    at::Tensor sa = (scale_a[1].scalar_type() == at::kFloat && scale_a[1].device() == self.device())
+                        ? scale_a[1] : scale_a[1].to(self.device(), at::kFloat);
+                    at::Tensor sb = (scale_b[1].scalar_type() == at::kFloat && scale_b[1].device() == self.device())
+                        ? scale_b[1] : scale_b[1].to(self.device(), at::kFloat);
+                    at::Tensor bsa = scale_a[0].is_contiguous() ? scale_a[0] : scale_a[0].contiguous();
+                    at::Tensor bsb = scale_b[0].is_contiguous() ? scale_b[0] : scale_b[0].contiguous();
                     const void* bias_ptr = nullptr;
                     int bias_dtype_code = 0;
                     at::Tensor bias_contig;
@@ -617,21 +831,28 @@ at::Tensor aten_scaled_mm_v2_cuda_override(
                     const uint8_t* a_ptr = a_c.data_ptr<uint8_t>();
                     const uint8_t* b_ptr = b_c.data_ptr<uint8_t>();
                     int split_k = compute_nvfp4_split_k(M, N, K, a_ptr, b_ptr, a_c.stride(0), b_c.stride(0));
-                    at::Tensor ws;
+                    cudaStream_t stream = c10::cuda::getCurrentCUDAStream(self.device().index()).stream();
+                    at::Tensor ws_guard;
                     float* ws_ptr = nullptr;
                     if (split_k > 1) {
-                        ws = at::empty({split_k, M, N}, a_c.options().dtype(at::kFloat));
-                        ws_ptr = ws.data_ptr<float>();
+                        int64_t ws_bytes = static_cast<int64_t>(split_k) * M * N * sizeof(float);
+                        ws_ptr = reinterpret_cast<float*>(
+                            get_scratch_workspace(self.device().index(), stream, ws_bytes, a_c.options(), ws_guard));
                     }
-                    cudaStream_t stream = c10::cuda::getCurrentCUDAStream(self.device().index()).stream();
                     launch_nvfp4_gemm_raw(
-                        a_ptr, b_ptr, bsa.data_ptr<uint8_t>(), bsb.data_ptr<uint8_t>(),
+                        a_ptr, b_ptr,
+                        reinterpret_cast<const uint8_t*>(bsa.data_ptr()),
+                        reinterpret_cast<const uint8_t*>(bsb.data_ptr()),
                         sa.data_ptr<float>(), sb.data_ptr<float>(), nullptr,
                         bias_ptr, bias_dtype_code, out.data_ptr(), ws_ptr, out_code,
                         M, N, K, a_c.stride(0), b_c.stride(0), out.stride(0),
                         split_k, true, stream);
                 } else if (M > 0 && N > 0) {
-                    out.zero_();
+                    if (bias.has_value() && bias->defined()) {
+                        out.copy_(bias->to(target_dt));
+                    } else {
+                        out.zero_();
+                    }
                 }
                 get_telemetry().nvfp4_mm_calls.fetch_add(1, std::memory_order_relaxed);
                 return out;
@@ -688,21 +909,6 @@ at::Tensor aten_scaled_mm_v2_cuda_override(
 // Phase 3: NVFP4 GEMM + Quantize / Dequantize + Hadamard + SR
 // ============================================================================
 
-// Reusable per-device Split-K workspace to avoid at::empty overhead in Narrow-M decode
-inline float* get_nvfp4_splitk_workspace(int device_idx, int64_t needed_floats, const c10::TensorOptions& opts) {
-    static std::mutex ws_mutex;
-    static at::Tensor ws_cache[32];
-    if (device_idx < 0 || device_idx >= 32) {
-        return nullptr;
-    }
-    std::lock_guard<std::mutex> lock(ws_mutex);
-    if (!ws_cache[device_idx].defined() || ws_cache[device_idx].numel() < needed_floats) {
-        int64_t alloc_floats = std::max(needed_floats, int64_t(16 * 32 * 16384));
-        ws_cache[device_idx] = at::empty({alloc_floats}, opts.dtype(at::kFloat));
-    }
-    return ws_cache[device_idx].data_ptr<float>();
-}
-
 inline at::Tensor nvfp4_gemm_op(
     const at::Tensor& a,
     const at::Tensor& b,
@@ -720,8 +926,8 @@ inline at::Tensor nvfp4_gemm_op(
     TORCH_CHECK(a.size(1) == b.size(1), "volta_native::nvfp4_gemm K/2 mismatch");
     c10::cuda::CUDAGuard device_guard(a.device());
 
-    at::Tensor a_c = (a.stride(1) == 1) ? a.view(at::kByte) : a.view(at::kByte).contiguous();
-    at::Tensor b_c = (b.stride(1) == 1) ? b.view(at::kByte) : b.view(at::kByte).contiguous();
+    at::Tensor a_c = (a.stride(1) == 1) ? a : a.contiguous();
+    at::Tensor b_c = (b.stride(1) == 1) ? b : b.contiguous();
 
     int M = static_cast<int>(a_c.size(0));
     int N = static_cast<int>(b_c.size(0));
@@ -747,8 +953,8 @@ inline at::Tensor nvfp4_gemm_op(
         ? tensor_scale_a : tensor_scale_a.to(a.device(), at::kFloat);
     at::Tensor sb = (tensor_scale_b.scalar_type() == at::kFloat && tensor_scale_b.device() == a.device())
         ? tensor_scale_b : tensor_scale_b.to(a.device(), at::kFloat);
-    at::Tensor bsa = block_scale_a.view(at::kByte).contiguous();
-    at::Tensor bsb = block_scale_b.view(at::kByte).contiguous();
+    at::Tensor bsa = block_scale_a.is_contiguous() ? block_scale_a : block_scale_a.contiguous();
+    at::Tensor bsb = block_scale_b.is_contiguous() ? block_scale_b : block_scale_b.contiguous();
 
     at::Tensor alpha_f;
     const float* alpha_ptr = nullptr;
@@ -771,23 +977,22 @@ inline at::Tensor nvfp4_gemm_op(
         bias_ptr = bias_contig.data_ptr();
     }
 
-    const uint8_t* a_ptr = a_c.data_ptr<uint8_t>();
-    const uint8_t* b_ptr = b_c.data_ptr<uint8_t>();
+    const uint8_t* a_ptr = reinterpret_cast<const uint8_t*>(a_c.data_ptr());
+    const uint8_t* b_ptr = reinterpret_cast<const uint8_t*>(b_c.data_ptr());
     int split_k = compute_nvfp4_split_k(M, N, K, a_ptr, b_ptr, a_c.stride(0), b_c.stride(0));
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream(a.device().index()).stream();
     float* ws_ptr = nullptr;
-    at::Tensor ws_fallback;
+    at::Tensor ws_guard;
     if (split_k > 1) {
-        int64_t needed = static_cast<int64_t>(split_k) * M * N;
-        ws_ptr = get_nvfp4_splitk_workspace(a.device().index(), needed, a_c.options());
-        if (ws_ptr == nullptr) {
-            ws_fallback = at::empty({needed}, a_c.options().dtype(at::kFloat));
-            ws_ptr = ws_fallback.data_ptr<float>();
-        }
+        int64_t ws_bytes = static_cast<int64_t>(split_k) * M * N * sizeof(float);
+        ws_ptr = reinterpret_cast<float*>(
+            get_scratch_workspace(a.device().index(), stream, ws_bytes, a_c.options(), ws_guard));
     }
 
-    cudaStream_t stream = c10::cuda::getCurrentCUDAStream(a.device().index()).stream();
     launch_nvfp4_gemm_raw(
-        a_ptr, b_ptr, bsa.data_ptr<uint8_t>(), bsb.data_ptr<uint8_t>(),
+        a_ptr, b_ptr,
+        reinterpret_cast<const uint8_t*>(bsa.data_ptr()),
+        reinterpret_cast<const uint8_t*>(bsb.data_ptr()),
         sa.data_ptr<float>(), sb.data_ptr<float>(), alpha_ptr,
         bias_ptr, bias_dtype_code, out.data_ptr(), ws_ptr, out_code,
         M, N, K, a_c.stride(0), b_c.stride(0), out.stride(0),
@@ -799,6 +1004,57 @@ inline at::Tensor nvfp4_gemm_op(
                   << ", split_k=" << split_k << ")\n";
     }
     return out;
+}
+
+inline at::Tensor nvfp4_bwd_dx_op(
+    const at::Tensor& grad_out,
+    const at::Tensor& weight_qdata,
+    const at::Tensor& weight_scale,
+    const at::Tensor& weight_block_scale,
+    int64_t orig_in,
+    bool hi_first
+) {
+    TORCH_CHECK(grad_out.is_cuda() && weight_qdata.is_cuda(), "volta_native::nvfp4_bwd_dx expects CUDA tensors");
+    TORCH_CHECK(grad_out.dim() == 2 && weight_qdata.dim() == 2, "volta_native::nvfp4_bwd_dx expects 2D tensors");
+    c10::cuda::CUDAGuard device_guard(grad_out.device());
+
+    at::Tensor g_c = (grad_out.scalar_type() == at::kBFloat16 && grad_out.stride(1) == 1)
+        ? grad_out : grad_out.to(at::kBFloat16).contiguous();
+    at::Tensor w_c = (weight_qdata.stride(1) == 1) ? weight_qdata : weight_qdata.contiguous();
+    at::Tensor ws_f = (weight_scale.scalar_type() == at::kFloat && weight_scale.device() == grad_out.device())
+        ? weight_scale : weight_scale.to(grad_out.device(), at::kFloat);
+    at::Tensor bsw = weight_block_scale.is_contiguous() ? weight_block_scale : weight_block_scale.contiguous();
+
+    int M = static_cast<int>(g_c.size(0));
+    int N = static_cast<int>(g_c.size(1));
+    int K_pad = static_cast<int>(w_c.size(1)) * 2;
+    int K_orig = static_cast<int>(orig_in);
+    TORCH_CHECK(K_orig <= K_pad && N <= w_c.size(0), "volta_native::nvfp4_bwd_dx shape mismatch");
+
+    at::Tensor dx = at::empty({M, K_orig}, g_c.options());
+    if (M > 0 && K_orig > 0 && N > 0) {
+        cudaStream_t stream = c10::cuda::getCurrentCUDAStream(grad_out.device().index()).stream();
+        at::Tensor ws_guard;
+        void* ws_ptr = nullptr;
+        if ((M % 128 == 0) && (N % 32 == 0) && (K_orig == K_pad) && (K_orig % 128 == 0)) {
+            int64_t ws_bytes = static_cast<int64_t>(M) * 2 * sizeof(float);
+            ws_ptr = get_scratch_workspace(grad_out.device().index(), stream, ws_bytes, g_c.options(), ws_guard);
+        }
+        launch_nvfp4_bwd_dx_raw(
+            reinterpret_cast<const uint16_t*>(g_c.data_ptr<at::BFloat16>()),
+            reinterpret_cast<const uint8_t*>(w_c.data_ptr()),
+            reinterpret_cast<const uint8_t*>(bsw.data_ptr()),
+            ws_f.data_ptr<float>(),
+            reinterpret_cast<uint16_t*>(dx.data_ptr<at::BFloat16>()),
+            ws_ptr,
+            M, N, K_orig, K_pad,
+            g_c.stride(0), w_c.stride(0), dx.stride(0),
+            hi_first, stream);
+    } else if (M > 0 && K_orig > 0) {
+        dx.zero_();
+    }
+    get_telemetry().nvfp4_mm_calls.fetch_add(1, std::memory_order_relaxed);
+    return dx;
 }
 
 inline std::tuple<at::Tensor, at::Tensor> quantize_nvfp4_core(
@@ -983,6 +1239,7 @@ void record_sdpa_event_op(int64_t event_type) {
 
 inline at::Tensor ensure_fa_aligned_4d(const at::Tensor& t) {
     if (t.stride(3) == 1 && (t.stride(2) % 8 == 0) &&
+        (t.stride(1) % 8 == 0) && (t.stride(0) % 8 == 0) &&
         (reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0)) {
         return t;
     }
@@ -1055,6 +1312,70 @@ std::tuple<at::Tensor, at::Tensor> flash_attn_fwd_op(
     return std::make_tuple(out, lse);
 }
 
+at::Tensor flash_attn_fwd_infer_op(
+    const at::Tensor& q,
+    const at::Tensor& k,
+    const at::Tensor& v,
+    bool is_causal,
+    c10::optional<double> scale_opt
+) {
+    TORCH_CHECK(q.is_cuda() && k.is_cuda() && v.is_cuda(), "volta_native::flash_attn_fwd_infer expects CUDA tensors");
+    TORCH_CHECK(q.dim() == 4 && k.dim() == 4 && v.dim() == 4, "volta_native::flash_attn_fwd_infer expects 4D [B, H, S, D]");
+    TORCH_CHECK(q.device() == k.device() && q.device() == v.device(), "volta_native::flash_attn_fwd_infer device mismatch");
+    TORCH_CHECK(q.scalar_type() == k.scalar_type() && q.scalar_type() == v.scalar_type(),
+                "volta_native::flash_attn_fwd_infer dtype mismatch");
+    bool is_bf16 = (q.scalar_type() == at::kBFloat16);
+    TORCH_CHECK(is_bf16 || q.scalar_type() == at::kHalf, "volta_native::flash_attn_fwd_infer expects bf16 or fp16");
+
+    int B = static_cast<int>(q.size(0));
+    int H_q = static_cast<int>(q.size(1));
+    int Sq = static_cast<int>(q.size(2));
+    int D = static_cast<int>(q.size(3));
+    int H_kv = static_cast<int>(k.size(1));
+    int Skv = static_cast<int>(k.size(2));
+    TORCH_CHECK(k.size(0) == B && v.size(0) == B, "volta_native::flash_attn_fwd_infer batch mismatch");
+    TORCH_CHECK(v.size(1) == H_kv && H_kv > 0 && H_q % H_kv == 0, "volta_native::flash_attn_fwd_infer head mismatch");
+    TORCH_CHECK(v.size(2) == Skv && k.size(3) == D && v.size(3) == D, "volta_native::flash_attn_fwd_infer shape mismatch");
+    TORCH_CHECK(D == 64 || D == 96 || D == 128, "volta_native::flash_attn_fwd_infer supports head_dim in {64, 96, 128}");
+
+    c10::cuda::CUDAGuard device_guard(q.device());
+    at::Tensor q_c = ensure_fa_aligned_4d(q);
+    at::Tensor k_c = ensure_fa_aligned_4d(k);
+    at::Tensor v_c = ensure_fa_aligned_4d(v);
+
+    at::Tensor out = at::empty({B, H_q, Sq, D}, q.options());
+
+    if (B > 0 && H_q > 0 && Sq > 0 && Skv > 0) {
+        float softmax_scale = scale_opt.has_value()
+            ? static_cast<float>(*scale_opt)
+            : (1.0f / std::sqrt(static_cast<float>(D)));
+        cudaStream_t stream = c10::cuda::getCurrentCUDAStream(q.device().index()).stream();
+        launch_volta_flash_attn_fwd_raw(
+            reinterpret_cast<const uint16_t*>(q_c.data_ptr()),
+            reinterpret_cast<const uint16_t*>(k_c.data_ptr()),
+            reinterpret_cast<const uint16_t*>(v_c.data_ptr()),
+            reinterpret_cast<uint16_t*>(out.data_ptr()),
+            nullptr,  // Skip LSE allocation and global write during inference!
+            B, H_q, H_kv, Sq, Skv, D,
+            q_c.stride(0), q_c.stride(1), q_c.stride(2),
+            k_c.stride(0), k_c.stride(1), k_c.stride(2),
+            v_c.stride(0), v_c.stride(1), v_c.stride(2),
+            out.stride(0), out.stride(1), out.stride(2),
+            0, 0,
+            softmax_scale, is_bf16, is_causal, stream);
+    } else if (B > 0 && H_q > 0 && Sq > 0) {
+        out.zero_();
+    }
+
+    get_telemetry().sdpa_calls.fetch_add(1, std::memory_order_relaxed);
+    if (get_config().log_enabled.load(std::memory_order_relaxed)) {
+        std::cerr << "[volta_native] flash_attn_fwd (B=" << B << ", H_q=" << H_q
+                  << ", H_kv=" << H_kv << ", Sq=" << Sq << ", Skv=" << Skv
+                  << ", D=" << D << ", causal=" << is_causal << ", infer=1)\n";
+    }
+    return out;
+}
+
 std::tuple<at::Tensor, at::Tensor, at::Tensor> flash_attn_bwd_op(
     const at::Tensor& grad_out,
     const at::Tensor& q,
@@ -1065,8 +1386,18 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> flash_attn_bwd_op(
     bool is_causal,
     c10::optional<double> scale_opt
 ) {
-    TORCH_CHECK(q.is_cuda() && k.is_cuda() && v.is_cuda() && out.is_cuda() && grad_out.is_cuda(),
+    TORCH_CHECK(q.is_cuda() && k.is_cuda() && v.is_cuda() && out.is_cuda() && grad_out.is_cuda() && lse.is_cuda(),
                 "volta_native::flash_attn_bwd expects CUDA tensors");
+    TORCH_CHECK(q.dim() == 4 && k.dim() == 4 && v.dim() == 4 && out.dim() == 4 && grad_out.dim() == 4,
+                "volta_native::flash_attn_bwd expects 4D [B, H, S, D]");
+    TORCH_CHECK(lse.dim() == 3, "volta_native::flash_attn_bwd expects 3D lse [B, H_q, Sq]");
+    TORCH_CHECK(q.device() == k.device() && q.device() == v.device() &&
+                q.device() == out.device() && q.device() == grad_out.device() && q.device() == lse.device(),
+                "volta_native::flash_attn_bwd device mismatch");
+    TORCH_CHECK(q.scalar_type() == k.scalar_type() && q.scalar_type() == v.scalar_type() &&
+                q.scalar_type() == out.scalar_type() && q.scalar_type() == grad_out.scalar_type(),
+                "volta_native::flash_attn_bwd dtype mismatch");
+    TORCH_CHECK(lse.scalar_type() == at::kFloat, "volta_native::flash_attn_bwd expects float32 lse");
     bool is_bf16 = (q.scalar_type() == at::kBFloat16);
     TORCH_CHECK(is_bf16 || q.scalar_type() == at::kHalf, "volta_native::flash_attn_bwd expects bf16 or fp16");
 
@@ -1076,6 +1407,18 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> flash_attn_bwd_op(
     int D = static_cast<int>(q.size(3));
     int H_kv = static_cast<int>(k.size(1));
     int Skv = static_cast<int>(k.size(2));
+    TORCH_CHECK(k.size(0) == B && v.size(0) == B && out.size(0) == B && grad_out.size(0) == B,
+                "volta_native::flash_attn_bwd batch mismatch");
+    TORCH_CHECK(v.size(1) == H_kv && H_kv > 0 && H_q % H_kv == 0,
+                "volta_native::flash_attn_bwd head mismatch");
+    TORCH_CHECK(v.size(2) == Skv && k.size(3) == D && v.size(3) == D,
+                "volta_native::flash_attn_bwd shape mismatch");
+    TORCH_CHECK(out.sizes() == q.sizes() && grad_out.sizes() == q.sizes(),
+                "volta_native::flash_attn_bwd out/grad_out shape mismatch");
+    TORCH_CHECK(lse.size(0) == B && lse.size(1) == H_q && lse.size(2) == Sq,
+                "volta_native::flash_attn_bwd lse shape mismatch");
+    TORCH_CHECK(D == 64 || D == 96 || D == 128,
+                "volta_native::flash_attn_bwd supports head_dim in {64, 96, 128}");
 
     c10::cuda::CUDAGuard device_guard(q.device());
     at::Tensor q_c = ensure_fa_aligned_4d(q);
@@ -1137,11 +1480,13 @@ TORCH_LIBRARY(volta_native, m) {
     m.def("quantize_per_tensor_fp8(Tensor x, Tensor scale, ScalarType output_type) -> Tensor");
     m.def("dequantize_per_tensor_fp8(Tensor x, Tensor scale, ScalarType output_type) -> Tensor");
     m.def("nvfp4_gemm(Tensor a, Tensor b, Tensor tensor_scale_a, Tensor tensor_scale_b, Tensor block_scale_a, Tensor block_scale_b, Tensor? bias=None, ScalarType? out_dtype=None, Tensor? alpha=None, bool hi_first=True) -> Tensor");
+    m.def("nvfp4_bwd_dx(Tensor grad_out, Tensor weight_qdata, Tensor weight_scale, Tensor weight_block_scale, int orig_in, bool hi_first=True) -> Tensor");
     m.def("quantize_nvfp4(Tensor x, Tensor per_tensor_scale, float epsilon=0.0, bool pad_16x=False, bool hi_first=True) -> (Tensor, Tensor)");
     m.def("quantize_nvfp4_sr(Tensor x, Tensor per_tensor_scale, int seed=1, float epsilon=0.0, bool pad_16x=False, bool hi_first=True) -> (Tensor, Tensor)");
     m.def("dequantize_nvfp4(Tensor qx, Tensor per_tensor_scale, Tensor block_scales, ScalarType output_type, bool hi_first=True) -> Tensor");
     m.def("hadamard_transform_16(Tensor x, Tensor? signs=None) -> Tensor");
     m.def("flash_attn_fwd(Tensor q, Tensor k, Tensor v, bool is_causal=False, float? scale=None) -> (Tensor, Tensor)");
+    m.def("flash_attn_fwd_infer(Tensor q, Tensor k, Tensor v, bool is_causal=False, float? scale=None) -> Tensor");
     m.def("flash_attn_bwd(Tensor grad_out, Tensor q, Tensor k, Tensor v, Tensor out, Tensor lse, bool is_causal=False, float? scale=None) -> (Tensor, Tensor, Tensor)");
     m.def("get_stats() -> int[]");
     m.def("reset_stats() -> ()");
@@ -1149,6 +1494,7 @@ TORCH_LIBRARY(volta_native, m) {
     m.def("is_sm70_device(int device_idx) -> bool");
     m.def("is_strict_mode() -> bool");
     m.def("record_sdpa_event(int event_type) -> ()");
+    m.def("clear_caches() -> ()");
 }
 
 TORCH_LIBRARY_IMPL(volta_native, CUDA, m) {
@@ -1159,11 +1505,13 @@ TORCH_LIBRARY_IMPL(volta_native, CUDA, m) {
     m.impl("quantize_per_tensor_fp8", &volta_native::quantize_per_tensor_fp8_op);
     m.impl("dequantize_per_tensor_fp8", &volta_native::dequantize_per_tensor_fp8_op);
     m.impl("nvfp4_gemm", &volta_native::nvfp4_gemm_op);
+    m.impl("nvfp4_bwd_dx", &volta_native::nvfp4_bwd_dx_op);
     m.impl("quantize_nvfp4", &volta_native::quantize_nvfp4_op);
     m.impl("quantize_nvfp4_sr", &volta_native::quantize_nvfp4_sr_op);
     m.impl("dequantize_nvfp4", &volta_native::dequantize_nvfp4_op);
     m.impl("hadamard_transform_16", &volta_native::hadamard_transform_16_op);
     m.impl("flash_attn_fwd", &volta_native::flash_attn_fwd_op);
+    m.impl("flash_attn_fwd_infer", &volta_native::flash_attn_fwd_infer_op);
     m.impl("flash_attn_bwd", &volta_native::flash_attn_bwd_op);
 }
 
@@ -1174,6 +1522,7 @@ TORCH_LIBRARY_IMPL(volta_native, CatchAll, m) {
     m.impl("is_sm70_device", &volta_native::is_sm70_device_op);
     m.impl("is_strict_mode", &volta_native::is_strict_mode_op);
     m.impl("record_sdpa_event", &volta_native::record_sdpa_event_op);
+    m.impl("clear_caches", &volta_native::clear_scratch_workspaces_op);
 }
 
 TORCH_LIBRARY_IMPL(aten, CUDA, m) {

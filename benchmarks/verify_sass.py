@@ -77,7 +77,10 @@ def _find_inner_loop_indices(lines: list[str]) -> list[tuple[int, int]]:
     return loops
 
 
-def lint_kernels(target_substrings: tuple[str, ...]) -> bool:
+def lint_kernels(
+    target_substrings: tuple[str, ...],
+    decode_substrings: tuple[str, ...] = (),
+) -> bool:
     cuobjdump = _find_cuobjdump()
     pyd_path = _find_pyd()
     print(f"Linter target: {pyd_path}")
@@ -86,13 +89,17 @@ def lint_kernels(target_substrings: tuple[str, ...]) -> bool:
     sass = subprocess.check_output([cuobjdump, "-sass", pyd_path], text=True)
     funcs = _split_functions(sass)
 
-    matched = {k: v for k, v in funcs.items() if any(sub in k for sub in target_substrings)}
-    if not matched:
+    matched_tc = {k: v for k, v in funcs.items() if any(sub in k for sub in target_substrings)}
+    matched_dec = {
+        k: v for k, v in funcs.items()
+        if any(sub in k for sub in decode_substrings) and k not in matched_tc
+    }
+    if not matched_tc:
         print(f"ERROR: No SASS functions matched {target_substrings}")
         return False
 
     all_ok = True
-    for name, lines in matched.items():
+    for name, lines in matched_tc.items():
         body = "\n".join(lines)
         hmma_cnt = len(re.findall(r"\bHMMA\.884\b", body))
         ldl_cnt = len(re.findall(r"\bLDL(?:\.\w+)?\b", body))
@@ -124,6 +131,32 @@ def lint_kernels(target_substrings: tuple[str, ...]) -> bool:
             f"LDL={ldl_cnt}, STL={stl_cnt}, loop_HFMA2/HMUL2/HADD2={loop_fp16_cnt}"
         )
 
+    for name, lines in matched_dec.items():
+        body = "\n".join(lines)
+        ldl_cnt = len(re.findall(r"\bLDL(?:\.\w+)?\b", body))
+        stl_cnt = len(re.findall(r"\bSTL(?:\.\w+)?\b", body))
+
+        loops = _find_inner_loop_indices(lines)
+        loop_fp16_cnt = 0
+        for s_idx, e_idx in loops:
+            loop_body = "\n".join(lines[s_idx : e_idx + 1])
+            loop_fp16_cnt += len(re.findall(r"\b(?:HFMA2|HMUL2|HADD2)\b", loop_body))
+
+        status = "PASS"
+        if ldl_cnt > 0 or stl_cnt > 0 or loop_fp16_cnt > 0:
+            status = "FAIL"
+            all_ok = False
+
+        short_name = next((sub for sub in decode_substrings if sub in name), name[:40])
+        if len(name) > len(short_name) + 20:
+            idx = name.find(short_name)
+            tail = name[idx:]
+            short_name = tail[:60] + ("..." if len(tail) > 60 else "")
+        print(
+            f"[{status}] [DECODE] {short_name}\n"
+            f"       LDL={ldl_cnt}, STL={stl_cnt}, loop_HFMA2/HMUL2/HADD2={loop_fp16_cnt}"
+        )
+
     return all_ok
 
 
@@ -134,18 +167,30 @@ if __name__ == "__main__":
         "vbf16_256x128x32",
         "fp8_256x128x64_1cta_nt",
         "fp8_128x128x64_2cta_nt",
+        "fp8_gmem_unpack_256x256x32_f16acc_1cta_nt",
         "fp8_gmem_unpack_256x128x32_1cta_nt",
         "fp8_gmem_unpack_128x128x32_2cta_nt",
+        "fp8_gmem_unpack_128x128x32_2cta_nn",
         "fp8_block128_128x128x64_1cta_nt",
         "fp8_gemm_general_kernel",
+        "nvfp4_gmem_unpack_256x256x32_f16acc_1cta_nt",
         "nvfp4_gmem_unpack_256x128x32_1cta_nt",
         "nvfp4_gmem_unpack_128x128x32_2cta_nt",
         "nvfp4_narrow_64x64_nt",
+        "nvfp4_bwd_dx_128x128x32_2cta",
+        "nvfp4_bwd_dx_kernel",
         "nvfp4_gemm_general_kernel",
         "volta_flash_attn_fwd_kernel",
         "volta_flash_attn_bwd_dq_kernel",
         "volta_flash_attn_bwd_dkv_kernel",
     )
-    targets = tuple(sys.argv[1:]) if len(sys.argv) > 1 else default_targets
-    ok = lint_kernels(targets)
+    decode_targets = (
+        "vbf16_decode_warp_nt",
+        "fp8_decode_warp_nt",
+        "nvfp4_decode_warp_nt",
+    )
+    if len(sys.argv) > 1:
+        ok = lint_kernels(tuple(sys.argv[1:]))
+    else:
+        ok = lint_kernels(default_targets, decode_targets)
     sys.exit(0 if ok else 1)

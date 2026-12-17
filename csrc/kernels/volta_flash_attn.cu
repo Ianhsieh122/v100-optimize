@@ -79,6 +79,7 @@ __device__ __forceinline__ float load_tile_gmem_to_smem(
         e_max = max(e_max, smem_emax[3]);
         e_shift = e_max - 30;
         scale = make_pow2_scale(e_max);
+        __syncthreads();  // Ensure all warps finish reading smem_emax before any next-tile write
     }
 
     #pragma unroll

@@ -8,6 +8,24 @@ resolution-markers = [
 ]
 
 [[package]]
+name = "comfy-kitchen"
+version = "0.2.44"
+source = { registry = "https://pypi.org/simple" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/e1/07/cfb46402087a59be159a5e77d8890e50dfe23ac8e6f003b90003118e5086/comfy_kitchen-0.2.44-cp310-cp310-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:7a504683fee5f4761ba6a34584b805bb7647fd8eb034b7b5f27932470e24730b", size = 52803197, upload-time = "2026-12-14T06:13:20.445Z" },
+    { url = "https://files.pythonhosted.org/packages/b4/2b/3983253dfae3e83a4d3c6c1477343b1bdc4893fd574b3e639183848d29c7/comfy_kitchen-0.2.44-cp310-cp310-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:12de385d923e176d05e6b84eef3949110b8aaa331ed4bc4842341ca6c89db102", size = 95290764, upload-time = "2026-12-14T06:13:23.934Z" },
+    { url = "https://files.pythonhosted.org/packages/74/db/22b0a8a42a2a580a496fb59bb99e280b38488ed686114839ca64bba35704/comfy_kitchen-0.2.44-cp310-cp310-win_amd64.whl", hash = "sha256:d4667d3bcc32a7e87502b4a9ed50e3403bc0e6ae46f1d415b086197d0bd30138", size = 89935312, upload-time = "2026-12-14T06:13:27.606Z" },
+    { url = "https://files.pythonhosted.org/packages/c1/5c/9710be2eb47519dcb7909682038a436924d015a2b40b5a83268cceacdaf3/comfy_kitchen-0.2.44-cp311-cp311-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:ebb276c3e5ad31dc04265b7dd874cbe888f02dd8b206f308c540fbf54d843330", size = 52802908, upload-time = "2026-12-14T06:13:30.604Z" },
+    { url = "https://files.pythonhosted.org/packages/d5/e9/a2a4f917585cd273167445757e0216dca7f08122cca5563c64e4c412f804/comfy_kitchen-0.2.44-cp311-cp311-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:13174ae85580e37b4fae2ffd1c9d95e676db9fec9141de3db787161f2f88a4fd", size = 95290273, upload-time = "2026-12-14T06:13:34.081Z" },
+    { url = "https://files.pythonhosted.org/packages/54/87/6f4f4613a10fd764084201583c80e5076f5777cdf65715f412bba9481518/comfy_kitchen-0.2.44-cp311-cp311-win_amd64.whl", hash = "sha256:25925d91c9c838caaf7fd15ea6c3f2fe31edfb2a19c6ccd4916e230334e8bba5", size = 89935294, upload-time = "2026-12-14T06:13:38.512Z" },
+    { url = "https://files.pythonhosted.org/packages/ef/ba/0b28fcc2ff93f918772263128ecc6e0b52a2f342a57aa0c75c006e6bb0db/comfy_kitchen-0.2.44-cp312-abi3-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:8cc9483368da48b64253c3969bcca821edd8474c2206504e7174553c96e11e71", size = 52799633, upload-time = "2026-12-14T06:13:41.672Z" },
+    { url = "https://files.pythonhosted.org/packages/5d/57/aac799a68e0943af503aa544905a340081192e6d8620e6e1f2662559d181/comfy_kitchen-0.2.44-cp312-abi3-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:13ea0b225527ff71e8c277c8552f6f14f0036363ed8f5854e3d19c03359e5115", size = 95282549, upload-time = "2026-12-14T06:13:44.974Z" },
+    { url = "https://files.pythonhosted.org/packages/d6/52/4f720068c3262b87c476fcfd83f16244b2af3eef5494ebb046c7d94c2eba/comfy_kitchen-0.2.44-cp312-abi3-win_amd64.whl", hash = "sha256:1179bb0f5710ff9c98841a3c7066245ca68726cd3cd45738a60e0f454478c75c", size = 89937996, upload-time = "2026-12-14T06:13:51.858Z" },
+    { url = "https://files.pythonhosted.org/packages/90/15/0e802b44fd18e8fbbd3456740c2af23bae69dfff4b8413caef2614035f99/comfy_kitchen-0.2.44-cp312-abi3-win_arm64.whl", hash = "sha256:b9f7c0d84fcf5e9ec7a9bd1a7292e2162caf5e1598375ac574c9521eb7b8d59e", size = 23747415, upload-time = "2026-12-14T06:13:55.081Z" },
+    { url = "https://files.pythonhosted.org/packages/72/10/33a338ffa9b6403f3cadff7840b87f444dfdac8fadd381513be7d750eef4/comfy_kitchen-0.2.44-py3-none-any.whl", hash = "sha256:5adc42efbd287d8009cc90467a63d6a0ab359554b7c8f5f8274e95b066de9820", size = 384730, upload-time = "2026-12-14T06:13:56.975Z" },
+]
+
+[[package]]
 name = "cuda-bindings"
 version = "13.4.4"
 source = { registry = "https://pypi.org/simple" }
@@ -966,5 +984,14 @@ dependencies = [
     { name = "torch", version = "2.15.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
 ]
 
+[package.optional-dependencies]
+comfy = [
+    { name = "comfy-kitchen" },
+]
+
 [package.metadata]
-requires-dist = [{ name = "torch", specifier = ">=2.6.0" }]
+requires-dist = [
+    { name = "comfy-kitchen", marker = "extra == 'comfy'" },
+    { name = "torch", specifier = ">=2.6.0" },
+]
+provides-extras = ["comfy"]

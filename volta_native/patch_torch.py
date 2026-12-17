@@ -72,7 +72,7 @@ def _volta_sdpa(
     if (
         dev_q != key.device.index
         or dev_q != value.device.index
-        or not torch.ops.volta_native.is_sm70_device(dev_q)
+        or not volta_native.is_sm70_device(dev_q)
     ):
         torch.ops.volta_native.record_sdpa_event(0)
         return _ORIG_SDPA(
@@ -129,7 +129,13 @@ def _volta_sdpa(
             and h_k == h_v and h_k > 0 and (h_q == h_k or (enable_gqa and h_q % h_k == 0))
         )
         if supported:
-            out = _VoltaFlashAttnFunction.apply(q, k, v, bool(is_causal), scale)
+            needs_grad = torch.is_grad_enabled() and (
+                q.requires_grad or k.requires_grad or v.requires_grad
+            )
+            if needs_grad:
+                out = _VoltaFlashAttnFunction.apply(q, k, v, bool(is_causal), scale)
+            else:
+                out = torch.ops.volta_native.flash_attn_fwd_infer(q, k, v, bool(is_causal), scale)
             return out.squeeze(0) if squeezed_3d else out
 
     if torch.ops.volta_native.is_strict_mode():

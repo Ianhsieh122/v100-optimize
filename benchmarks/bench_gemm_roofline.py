@@ -53,6 +53,8 @@ def run_shape(dev: torch.device, label: str, M: int, N: int, K: int) -> dict:
     def run_fp16():
         a16 = torch.randn(M, K, device=dev, dtype=torch.float16)
         b16_t = torch.randn(N, K, device=dev, dtype=torch.float16).t()
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats(dev)
         return bench_op(lambda: torch.mm(a16, b16_t))
 
     ms_fp16, vram_fp16 = measure_peak_vram_mb(dev, run_fp16)
@@ -61,6 +63,8 @@ def run_shape(dev: torch.device, label: str, M: int, N: int, K: int) -> dict:
     def run_stock_bf16():
         a_bf = torch.randn(M, K, device=dev, dtype=torch.bfloat16)
         b_bf_t = torch.randn(N, K, device=dev, dtype=torch.bfloat16).t()
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats(dev)
         volta_native.disable()
         try:
             w, it = (2, 5) if flops > 5e11 else (3, 15)
@@ -74,16 +78,23 @@ def run_shape(dev: torch.device, label: str, M: int, N: int, K: int) -> dict:
     def run_volta_bf16():
         a_bf = torch.randn(M, K, device=dev, dtype=torch.bfloat16)
         b_bf_t = torch.randn(N, K, device=dev, dtype=torch.bfloat16).t()
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats(dev)
         return bench_op(lambda: torch.mm(a_bf, b_bf_t))
 
     ms_vbf, vram_vbf = measure_peak_vram_mb(dev, run_volta_bf16)
     tf_vbf = flops / (ms_vbf * 1e-3) / 1e12
 
     def run_fp8():
-        a8 = torch.randn(M, K, device=dev, dtype=torch.float16).to(torch.float8_e4m3fn)
-        b8_t = torch.randn(N, K, device=dev, dtype=torch.float16).to(torch.float8_e4m3fn).t()
+        a16 = torch.randn(M, K, device=dev, dtype=torch.float16)
+        b16 = torch.randn(N, K, device=dev, dtype=torch.float16)
+        a8 = a16.to(torch.float8_e4m3fn)
+        b8_t = b16.to(torch.float8_e4m3fn).t()
+        del a16, b16
         sa = torch.tensor(1.0, device=dev, dtype=torch.float32)
         sb = torch.tensor(1.0, device=dev, dtype=torch.float32)
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats(dev)
         return bench_op(lambda: torch._scaled_mm(a8, b8_t, sa, sb, out_dtype=torch.bfloat16))
 
     ms_fp8, vram_fp8 = measure_peak_vram_mb(dev, run_fp8)

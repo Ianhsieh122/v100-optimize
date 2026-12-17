@@ -183,57 +183,81 @@
 
 ## Suite E: Unified GEMM Roofline (`benchmarks/bench_gemm_roofline.py`, `cuda:0` V100-SXM2-16GB)
 
+> [!NOTE]
+> Updated after the VRAM Speed & Efficiency optimization pass (fast-path BF16 bias epilogue, BF16/FP8/NVFP4 warp-decode kernels, per-stream persistent scratch workspaces, version-safe BF16 weight-scale cache, zero-copy QLoRA backward, inference-only FlashAttention `LSE` skip, fused FP8→FP8 output epilogue, and fixed post-setup Peak VRAM accounting).
+
 ### Square Reference Shape
 | Shape (`M×N×K`) | Stock FP16 TC | Stock BF16 (SIMT) | `volta-native` BF16 | `volta-native` FP8 | `volta-native` NVFP4 | BF16 Speedup | FP8 % FP16 | Peak VRAM (BF16 / FP8 / NVFP4 MB) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `4096×4096×4096` | 1.620 ms (84.8 TF) | 11.982 ms (11.5 TF) | **2.006 ms (68.5 TF)** | **1.503 ms (91.4 TF)** | **2.328 ms (59.0 TF)** | **5.97×** | 107.8% | 104.2 / 72.1 / 58.1 |
+| `4096×4096×4096` | 1.619 ms (84.9 TF) | 11.922 ms (11.5 TF) | **1.955 ms (70.3 TF)** | **1.719 ms (79.9 TF)** | **1.706 ms (80.6 TF)** | **6.10×** | 94.2% | 105.2 / 73.2 / 59.2 |
 
 ### Diffusion Shapes (FLUX / Wan / DiT)
 | Shape (`M×N×K`) | Stock FP16 TC | Stock BF16 (SIMT) | `volta-native` BF16 | `volta-native` FP8 | `volta-native` NVFP4 | BF16 Speedup | FP8 % FP16 | Peak VRAM (BF16 / FP8 / NVFP4 MB) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `1024×3072×3072` | 0.274 ms (70.4 TF) | 1.926 ms (10.0 TF) | **0.455 ms (42.5 TF)** | **0.334 ms (57.9 TF)** | **0.501 ms (38.6 TF)** | **4.24×** | 82.2% | 38.2 / 38.1 / 20.9 |
-| `1024×12288×3072` | 0.847 ms (91.3 TF) | 7.456 ms (10.4 TF) | **1.166 ms (66.3 TF)** | **0.829 ms (93.2 TF)** | **1.345 ms (57.5 TF)** | **6.39×** | 102.1% | 110.3 / 119.1 / 54.1 |
-| `1024×3072×12288` | 0.872 ms (88.6 TF) | 8.365 ms (9.2 TF) | **1.675 ms (46.1 TF)** | **1.202 ms (64.3 TF)** | **1.874 ms (41.3 TF)** | **4.99×** | 72.6% | 110.2 / 128.1 / 41.1 |
-| `1024×5120×13824` | 1.530 ms (94.8 TF) | 12.978 ms (11.2 TF) | **2.122 ms (68.3 TF)** | **1.419 ms (102.1 TF)** | **2.940 ms (49.3 TF)** | **6.12×** | 107.8% | 182.2 / 226.1 / 64.6 |
-| `4096×3072×3072` | 0.853 ms (90.6 TF) | 7.635 ms (10.1 TF) | **1.111 ms (69.6 TF)** | **0.858 ms (90.1 TF)** | **1.396 ms (55.4 TF)** | **6.87×** | 99.4% | 74.2 / 53.1 / 43.9 |
-| `4096×12288×3072` | 3.664 ms (84.4 TF) | 28.540 ms (10.8 TF) | **4.529 ms (68.3 TF)** | **3.453 ms (89.6 TF)** | **5.481 ms (56.4 TF)** | **6.30×** | 106.1% | 200.3 / 152.1 / 131.1 |
-| `4096×3072×12288` | 3.669 ms (84.3 TF) | 28.811 ms (10.7 TF) | **4.491 ms (68.9 TF)** | **3.250 ms (95.1 TF)** | **5.058 ms (61.1 TF)** | **6.41×** | 112.9% | 200.2 / 164.1 / 79.4 |
-| `4096×5120×13824` | 6.638 ms (87.4 TF) | 51.836 ms (11.2 TF) | **8.435 ms (68.7 TF)** | **5.904 ms (98.2 TF)** | **9.639 ms (60.2 TF)** | **6.15×** | 112.4% | 292.2 / 265.6 / 116.5 |
-| `16384×3072×3072` | 3.695 ms (83.7 TF) | 28.041 ms (11.0 TF) | **4.538 ms (68.1 TF)** | **3.464 ms (89.3 TF)** | **5.254 ms (58.9 TF)** | **6.18×** | 106.7% | 218.3 / 161.1 / 136.2 |
-| `16384×12288×3072` | 14.585 ms (84.8 TF) | 110.045 ms (11.2 TF) | **17.703 ms (69.9 TF)** | **13.518 ms (91.5 TF)** | **20.310 ms (60.9 TF)** | **6.22×** | 107.9% | 560.5 / 476.1 / 439.4 |
-| `16384×3072×12288` | 14.107 ms (87.7 TF) | 108.249 ms (11.4 TF) | **24.774 ms (49.9 TF)** | **13.100 ms (94.4 TF)** | **20.323 ms (60.9 TF)** | **4.37×** | 107.7% | 560.3 / 584.1 / 232.4 |
-| `16384×5120×13824` | 26.935 ms (86.1 TF) | 204.187 ms (11.4 TF) | **39.762 ms (58.3 TF)** | **23.807 ms (97.4 TF)** | **37.884 ms (61.2 TF)** | **5.14×** | 113.1% | 736.4 / 656.1 / 327.6 |
+| `1024×3072×3072` | 0.278 ms (69.6 TF) | 2.002 ms (9.7 TF) | **0.434 ms (44.5 TF)** | **0.376 ms (51.4 TF)** | **0.396 ms (48.8 TF)** | **4.61×** | 73.8% | 39.2 / 27.2 / 21.9 |
+| `1024×12288×3072` | 0.850 ms (91.0 TF) | 7.690 ms (10.1 TF) | **1.064 ms (72.7 TF)** | **0.963 ms (80.3 TF)** | **1.010 ms (76.6 TF)** | **7.23×** | 88.3% | 111.3 / 72.3 / 55.2 |
+| `1024×3072×12288` | 0.859 ms (90.0 TF) | 8.260 ms (9.4 TF) | **1.566 ms (49.4 TF)** | **1.239 ms (62.4 TF)** | **1.357 ms (57.0 TF)** | **5.28×** | 69.3% | 111.3 / 63.3 / 42.3 |
+| `1024×5120×13824` | 1.525 ms (95.1 TF) | 12.724 ms (11.4 TF) | **1.980 ms (73.2 TF)** | **1.419 ms (102.1 TF)** | **1.411 ms (102.7 TF)** | **6.43×** | 107.4% | 183.3 / 101.3 / 65.8 |
+| `4096×3072×3072` | 0.849 ms (91.1 TF) | 7.471 ms (10.3 TF) | **1.086 ms (71.2 TF)** | **0.959 ms (80.6 TF)** | **1.011 ms (76.5 TF)** | **6.88×** | 88.5% | 75.4 / 54.4 / 45.2 |
+| `4096×12288×3072` | 3.601 ms (85.9 TF) | 27.623 ms (11.2 TF) | **4.414 ms (70.1 TF)** | **3.454 ms (89.5 TF)** | **3.183 ms (97.2 TF)** | **6.26×** | 104.3% | 201.5 / 153.5 / 132.5 |
+| `4096×3072×12288` | 3.633 ms (85.1 TF) | 28.810 ms (10.7 TF) | **4.388 ms (70.5 TF)** | **3.326 ms (93.0 TF)** | **3.719 ms (83.1 TF)** | **6.57×** | 109.2% | 201.5 / 117.5 / 80.7 |
+| `4096×5120×13824` | 6.615 ms (87.7 TF) | 52.958 ms (10.9 TF) | **8.231 ms (70.4 TF)** | **5.194 ms (111.6 TF)** | **5.567 ms (104.1 TF)** | **6.43×** | 127.4% | 293.5 / 171.5 / 117.9 |
+| `16384×3072×3072` | 3.653 ms (84.7 TF) | 27.080 ms (11.4 TF) | **4.497 ms (68.8 TF)** | **3.358 ms (92.1 TF)** | **3.188 ms (97.0 TF)** | **6.02×** | 108.8% | 219.5 / 162.5 / 137.6 |
+| `16384×12288×3072` | 14.428 ms (85.7 TF) | 110.015 ms (11.2 TF) | **17.544 ms (70.5 TF)** | **12.195 ms (101.4 TF)** | **12.326 ms (100.4 TF)** | **6.27×** | 118.3% | 561.6 / 477.6 / 440.9 |
+| `16384×3072×12288` | 14.097 ms (87.7 TF) | 107.666 ms (11.5 TF) | **26.739 ms (46.3 TF)** | **11.378 ms (108.7 TF)** | **12.276 ms (100.8 TF)** | **4.03×** | 123.9% | 561.7 / 333.7 / 233.9 |
+| `16384×5120×13824` | 27.325 ms (84.9 TF) | 204.043 ms (11.4 TF) | **40.036 ms (57.9 TF)** | **20.866 ms (111.2 TF)** | **22.568 ms (102.8 TF)** | **5.10×** | 131.0% | 737.7 / 453.7 / 329.2 |
 
 ### LLM Prefill & Decode Shapes
 | Shape (`M×N×K`) | Stock FP16 TC | Stock BF16 (SIMT) | `volta-native` BF16 | `volta-native` FP8 | `volta-native` NVFP4 | BF16 Speedup | FP8 % FP16 | Peak VRAM (BF16 / FP8 / NVFP4 MB) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `1×4096×4096` | 0.065 ms (0.5 TF) | 0.054 ms (0.6 TF) | **0.641 ms (0.1 TF)** | **0.387 ms (0.1 TF)** | **0.097 ms (0.3 TF)** | **0.08×** | 16.7% | 40.1 / 56.1 / 49.3 |
-| `1×14336×4096` | 0.174 ms (0.7 TF) | 0.153 ms (0.8 TF) | **1.241 ms (0.1 TF)** | **0.476 ms (0.2 TF)** | **0.196 ms (0.6 TF)** | **0.12×** | 36.6% | 152.2 / 208.1 / 72.1 |
-| `1×5120×17408` | 0.238 ms (0.8 TF) | 0.237 ms (0.8 TF) | **2.693 ms (0.1 TF)** | **1.678 ms (0.1 TF)** | **0.236 ms (0.8 TF)** | **0.09×** | 14.2% | 210.2 / 296.1 / 88.4 |
-| `8×4096×4096` | 0.070 ms (3.9 TF) | 0.613 ms (0.4 TF) | **0.640 ms (0.4 TF)** | **0.402 ms (0.7 TF)** | **0.097 ms (2.8 TF)** | **0.96×** | 17.3% | 72.2 / 88.2 / 49.3 |
-| `8×14336×4096` | 0.170 ms (5.5 TF) | 0.799 ms (1.2 TF) | **1.244 ms (0.8 TF)** | **0.480 ms (2.0 TF)** | **0.196 ms (4.8 TF)** | **0.64×** | 35.4% | 152.4 / 208.2 / 72.1 |
-| `8×5120×17408` | 0.311 ms (4.6 TF) | 2.606 ms (0.5 TF) | **2.710 ms (0.5 TF)** | **1.736 ms (0.8 TF)** | **0.236 ms (6.1 TF)** | **0.96×** | 17.9% | 210.5 / 296.3 / 88.4 |
-| `32×4096×4096` | 0.066 ms (16.4 TF) | 0.614 ms (1.7 TF) | **0.654 ms (1.6 TF)** | **0.414 ms (2.6 TF)** | **0.098 ms (10.9 TF)** | **0.94×** | 15.8% | 72.6 / 88.2 / 49.5 |
-| `32×14336×4096` | 0.182 ms (20.6 TF) | 0.800 ms (4.7 TF) | **1.276 ms (2.9 TF)** | **0.488 ms (7.7 TF)** | **0.225 ms (16.7 TF)** | **0.63×** | 37.3% | 153.2 / 208.2 / 72.6 |
-| `32×5120×17408` | 0.305 ms (18.7 TF) | 2.610 ms (2.2 TF) | **2.743 ms (2.1 TF)** | **1.781 ms (3.2 TF)** | **0.267 ms (21.3 TF)** | **0.95×** | 17.1% | 211.5 / 296.7 / 88.6 |
-| `512×4096×4096` | 0.225 ms (76.3 TF) | 1.845 ms (9.3 TF) | **0.383 ms (44.9 TF)** | **0.225 ms (76.3 TF)** | **0.458 ms (37.5 TF)** | **4.82×** | 100.0% | 80.2 / 90.1 / 54.3 |
-| `512×14336×4096` | 0.664 ms (90.6 TF) | 5.907 ms (10.2 TF) | **0.993 ms (60.5 TF)** | **0.662 ms (90.9 TF)** | **1.093 ms (55.0 TF)** | **5.95×** | 100.3% | 170.3 / 210.1 / 86.8 |
-| `512×5120×17408` | 0.961 ms (95.0 TF) | 9.002 ms (10.1 TF) | **1.439 ms (63.4 TF)** | **0.905 ms (100.8 TF)** | **1.837 ms (49.7 TF)** | **6.26×** | 106.1% | 233.2 / 304.6 / 97.7 |
-| `2048×4096×4096` | 0.865 ms (79.4 TF) | 6.443 ms (10.7 TF) | **1.137 ms (60.5 TF)** | **0.851 ms (80.8 TF)** | **1.310 ms (52.5 TF)** | **5.67×** | 101.7% | 104.2 / 96.1 / 69.6 |
-| `2048×14336×4096` | 2.731 ms (88.1 TF) | 21.927 ms (11.0 TF) | **3.540 ms (67.9 TF)** | **2.650 ms (90.8 TF)** | **4.071 ms (59.1 TF)** | **6.19×** | 103.1% | 224.3 / 216.1 / 132.1 |
-| `2048×5120×17408` | 4.170 ms (87.6 TF) | 32.406 ms (11.3 TF) | **5.380 ms (67.9 TF)** | **3.743 ms (97.5 TF)** | **6.853 ms (53.3 TF)** | **6.02×** | 111.4% | 298.2 / 330.1 / 127.1 |
+| `1×4096×4096` | 0.055 ms (0.6 TF) | 0.055 ms (0.6 TF) | **0.052 ms (0.6 TF)** | **0.036 ms (0.9 TF)** | **0.087 ms (0.4 TF)** | **1.06×** | 154.3% | 41.7 / 25.7 / 20.9 |
+| `1×14336×4096` | 0.174 ms (0.7 TF) | 0.153 ms (0.8 TF) | **0.146 ms (0.8 TF)** | **0.084 ms (1.4 TF)** | **0.125 ms (0.9 TF)** | **1.04×** | 207.3% | 122.7 / 66.7 / 42.7 |
+| `1×5120×17408` | 0.239 ms (0.7 TF) | 0.238 ms (0.8 TF) | **0.215 ms (0.8 TF)** | **0.123 ms (1.5 TF)** | **0.167 ms (1.1 TF)** | **1.10×** | 194.2% | 180.7 / 96.7 / 58.9 |
+| `8×4096×4096` | 0.057 ms (4.7 TF) | 0.627 ms (0.4 TF) | **0.074 ms (3.6 TF)** | **0.077 ms (3.5 TF)** | **0.086 ms (3.1 TF)** | **8.50×** | 74.7% | 42.8 / 26.8 / 19.9 |
+| `8×14336×4096` | 0.173 ms (5.4 TF) | 0.814 ms (1.2 TF) | **0.188 ms (5.0 TF)** | **0.212 ms (4.4 TF)** | **0.126 ms (7.5 TF)** | **4.32×** | 81.6% | 123.0 / 66.9 / 42.7 |
+| `8×5120×17408` | 0.309 ms (4.6 TF) | 2.641 ms (0.5 TF) | **0.294 ms (4.9 TF)** | **0.299 ms (4.8 TF)** | **0.166 ms (8.6 TF)** | **8.99×** | 103.4% | 181.0 / 96.9 / 58.9 |
+| `32×4096×4096` | 0.066 ms (16.4 TF) | 0.627 ms (1.7 TF) | **0.233 ms (4.6 TF)** | **0.238 ms (4.5 TF)** | **0.085 ms (12.6 TF)** | **2.68×** | 27.6% | 43.2 / 27.1 / 24.0 |
+| `32×14336×4096` | 0.176 ms (21.3 TF) | 0.815 ms (4.6 TF) | **0.653 ms (5.8 TF)** | **0.773 ms (4.9 TF)** | **0.163 ms (23.1 TF)** | **1.25×** | 22.8% | 125.8 / 69.7 / 45.2 |
+| `32×5120×17408` | 0.308 ms (18.5 TF) | 2.642 ms (2.2 TF) | **0.991 ms (5.8 TF)** | **1.108 ms (5.1 TF)** | **0.186 ms (30.6 TF)** | **2.67×** | 27.8% | 184.1 / 99.5 / 61.2 |
+| `512×4096×4096` | 0.225 ms (76.3 TF) | 1.849 ms (9.3 TF) | **0.336 ms (51.2 TF)** | **0.238 ms (72.3 TF)** | **0.289 ms (59.5 TF)** | **5.51×** | 94.8% | 52.7 / 34.7 / 26.9 |
+| `512×14336×4096` | 0.664 ms (90.6 TF) | 5.633 ms (10.7 TF) | **0.823 ms (73.0 TF)** | **0.699 ms (86.0 TF)** | **0.771 ms (78.0 TF)** | **6.84×** | 94.9% | 142.8 / 84.8 / 59.5 |
+| `512×5120×17408` | 0.952 ms (95.8 TF) | 8.569 ms (10.7 TF) | **1.204 ms (75.8 TF)** | **0.899 ms (101.5 TF)** | **1.063 ms (85.9 TF)** | **7.12×** | 105.9% | 205.9 / 112.4 / 70.5 |
+| `2048×4096×4096` | 0.871 ms (78.9 TF) | 6.319 ms (10.9 TF) | **1.074 ms (64.0 TF)** | **0.788 ms (87.2 TF)** | **0.847 ms (81.1 TF)** | **5.88×** | 110.5% | 76.9 / 52.9 / 42.4 |
+| `2048×14336×4096` | 2.698 ms (89.1 TF) | 22.576 ms (10.7 TF) | **3.434 ms (70.0 TF)** | **2.666 ms (90.2 TF)** | **2.536 ms (94.8 TF)** | **6.57×** | 101.2% | 197.0 / 133.0 / 105.0 |
+| `2048×5120×17408` | 4.141 ms (88.2 TF) | 32.096 ms (11.4 TF) | **5.237 ms (69.7 TF)** | **3.560 ms (102.5 TF)** | **3.541 ms (103.1 TF)** | **6.13×** | 116.3% | 271.1 / 153.1 / 100.0 |
+
+### VRAM Speed, Decode Bandwidth & Bias Fast-Path Summary (`cuda:0`)
+
+| Benchmark | Before | After | Gain / Effective HBM2 BW |
+| --- | ---: | ---: | ---: |
+| **BF16 `F.linear(..., bias=True)` `4096×4096×4096`** | `~13.0 TF` | **`65.5 TF`** | **`~5.0×`** (matches no-bias `63.5 TF`) |
+| **BF16 `F.linear(..., bias=True)` `4096×3072×3072`** | `~13.0 TF` | **`67.8 TF`** | **`~5.2×`** |
+| **BF16 `F.linear(..., bias=True)` `4096×12288×3072`** | `~13.0 TF` | **`70.0 TF`** | **`~5.4×`** |
+| **BF16 `1×4096×4096` decode (GPU-only / CUDA Graph)** | `648 µs` (`52 GB/s`) | **`41.5 µs`** | **`15.6×`** (**`809.4 GB/s`**, 92% HBM2 read peak) |
+| **BF16 `1×5120×17408` decode (GPU-only / CUDA Graph)** | `2715 µs` (`66 GB/s`) | **`203.2 µs`** | **`13.4×`** (**`877.4 GB/s`**, 99.8% HBM2 read peak) |
+| **FP8 `1×4096×4096` decode (GPU-only / CUDA Graph)** | `377 µs` (`45 GB/s`) | **`24.9 µs`** | **`15.1×`** (**`673.1 GB/s`**) |
+| **FP8 `1×5120×17408` decode (GPU-only / CUDA Graph)** | `1675 µs` (`53 GB/s`) | **`109.4 µs`** | **`15.3×`** (**`814.7 GB/s`**) |
+| **NVFP4 `1×4096×4096` decode (GPU-only / CUDA Graph)** | `39 µs` (`240 GB/s`) | **`19.7 µs`** | **`2.0×`** (**`479.8 GB/s`**) |
+| **NVFP4 `1×5120×17408` decode (GPU-only / CUDA Graph)** | `149 µs` (`337 GB/s`) | **`76.7 µs`** | **`1.94×`** (**`654.0 GB/s`**, beats `500 GB/s` spec) |
+| **QLoRA FP8 50-step training (`test_08`)** | `105.53 ms` (2× weight copy) | **`104.33 ms`** (`0` dequant) | **`3.70×`** vs stock, **0** full-weight BF16 temp |
+| **QLoRA NVFP4 50-step training (`test_08`)** | `116.98 ms` (3.6× weight copy) | **`107.17 ms`** (`0` dequant) | **`3.63×`** vs stock (**−8.4%** step), **0** full-weight BF16 temp |
+
+### Windows Runtime & Dual-V100 Memory Best Practices
+- **Allocator fragmentation tuning (Windows):** Set `PYTORCH_CUDA_ALLOC_CONF=garbage_collection_threshold:0.8,max_split_size_mb:128` to minimize caching-allocator fragmentation and transient OOM spikes.
+- **Avoid PCIe Gen 2 ×1 offload cliff:** On hosts where SXM2 V100s run over PCIe Gen 2 ×1 (~0.4 GB/s host↔GPU), keep models quantized (FP8 `0.5×` / NVFP4 `0.28×`) and shard >16 GB models across both V100s (`cuda:0` + `cuda:1` = 32 GB HBM2) rather than offloading layers to system RAM.
+- **Cache cleanup:** Call `volta_native.clear_caches()` anytime you want to release per-stream scratch workspaces and cached BF16 weight scales.
 
 ---
 
-## Unified Suite A–E Verification Checklist (Phase 5A Complete)
+## Unified Suite A–E Verification Checklist (VRAM Speed & Efficiency Pass Complete)
 
 | Suite | Scope | Status | Evidence |
 | --- | --- | --- | --- |
-| **Suite A** | Numerical Accuracy & Torture (`tests/test_01..04`) | **PASS** | `219 / 219 PASSED` (Virtual BF16, FP8, NVFP4, FlashAttention fwd+bwd) |
-| **Suite B** | Zero-Edit `.pth`, `comfy-kitchen` DiT E2E, Mixed-GPU (`tests/test_05..07`) | **PASS** | `12 / 12 PASSED` (`test_05`: 6/6, `test_06`: 2/2 at `5.68×`/`5.08×`, `test_07`: 4/4) |
-| **Suite C** | SASS Compiler Linter (`benchmarks/verify_sass.py`) & `ncu` | **PASS (SASS)** / Blocked (`ncu` perm) | `70 / 70 PASS` (`HMMA.884` in loop, `0 LDL`, `0 STL`, `0` loop `HFMA2/HMUL2/HADD2`); `ncu` returned `ERR_NVGPUCTRPERM` on host |
-| **Suite D** | Training & QLoRA Fine-Tuning (`tests/test_08`) | **PASS** | `3 / 3 PASSED` (6L BF16 `0.52%` vs FP32; FP8 QLoRA `0.500×` VRAM / `3.68×`; NVFP4 QLoRA `0.281×` VRAM / `3.34×`) |
-| **Suite E** | Unified Roofline & SDPA Benchmarks (`bench_gemm_roofline.py`, `bench_sdpa.py`) | **PASS** | Diffusion + LLM GEMM tables (up to `102.1 TF` FP8, `69.9 TF` BF16, `61.2 TF` NVFP4) + SDPA (`2.82×–16.00×`, `87.7%–99.3%` VRAM saved) |
+| **Suite A** | Numerical Accuracy & Torture (`tests/test_01..04`) | **PASS** | `226 / 226 PASSED` (incl. BF16 bias fast-path, scale-cache invalidation, decode, FP8 NN, NVFP4 `bwd_dx`, FlashAttention fwd+infer+bwd) |
+| **Suite B** | Zero-Edit `.pth`, `comfy-kitchen` DiT E2E, Mixed-GPU (`tests/test_05..07`, `test_09`) | **PASS** | `19 / 19 PASSED` |
+| **Suite C** | SASS Compiler Linter (`benchmarks/verify_sass.py`) | **PASS** | All Tensor Core GEMM/Attention/NN/`bwd_dx` & Decode kernels pass (`0 LDL`, `0 STL`, `0` inner-loop `HFMA2/HMUL2/HADD2`) |
+| **Suite D** | Training & Zero-Copy QLoRA (`tests/test_08`) | **PASS** | `5 / 5 PASSED` (FP8 `3.70×` / NVFP4 `3.63×`, `fp8_dequant_calls=0`, `nvfp4_dequant_calls=0`) |
+| **Suite E** | Unified Roofline, Bias & Decode Benchmarks | **PASS** | Up to `111.6 TF` FP8, `104.1 TF` NVFP4, `75.8 TF` BF16, `877.4 GB/s` BF16 decode, `814.7 GB/s` FP8 decode, `654.0 GB/s` NVFP4 decode |
 
 > [!NOTE]
 > **Phase 5B & Phase 6 Deferred:** Experimental Dual-Engine `HMMA.884 + IDP4A` NVFP4 (`nvfp4_dual_engine.cu`) and `cublasLt` proxy (`csrc/cublaslt_proxy/`) are intentionally not started yet per Phase 5A stop gate.

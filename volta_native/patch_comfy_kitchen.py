@@ -7,46 +7,46 @@ import types
 import torch
 
 _CK_PATCHED = False
+_OK_RESULT = None
 
 
 def _sm70_only_rule(kwargs):
-    from comfy_kitchen.constraints import ValidationResult
+    global _OK_RESULT
     import volta_native
 
-    if not volta_native.is_enabled():
+    if not volta_native._ENABLED:
+        from comfy_kitchen.constraints import ValidationResult
         return ValidationResult.fail("__volta__", "volta_native is disabled")
 
-    primary = None
-    primary_name = "x"
-    for key in ("x", "qx", "a"):
-        val = kwargs.get(key)
-        if val is not None:
-            primary = val
-            primary_name = key
-            break
+    primary = kwargs.get("x")
+    if primary is None:
+        primary = kwargs.get("qx")
+    if primary is None:
+        primary = kwargs.get("a")
 
     if primary is None or not isinstance(primary, torch.Tensor) or not primary.is_cuda:
-        return ValidationResult.fail(primary_name, "requires CUDA tensor on sm_70")
+        from comfy_kitchen.constraints import ValidationResult
+        return ValidationResult.fail("x", "requires CUDA tensor on sm_70")
     dev_idx = primary.device.index
     if not volta_native.is_sm70_device(dev_idx):
-        return ValidationResult.fail(primary_name, f"device cuda:{dev_idx} is not sm_70")
+        from comfy_kitchen.constraints import ValidationResult
+        return ValidationResult.fail("x", f"device cuda:{dev_idx} is not sm_70")
 
-    for key in (
-        "x", "qx", "a", "b", "scale", "per_tensor_scale", "block_scales",
-        "tensor_scale_a", "tensor_scale_b", "block_scale_a", "block_scale_b",
-        "bias", "alpha",
-    ):
-        val = kwargs.get(key)
+    for val in kwargs.values():
         if isinstance(val, torch.Tensor):
             if not val.is_cuda or val.device.index != dev_idx:
-                return ValidationResult.fail(key, f"must reside on cuda:{dev_idx}")
-    return ValidationResult.ok()
+                from comfy_kitchen.constraints import ValidationResult
+                return ValidationResult.fail("tensor", f"must reside on cuda:{dev_idx}")
+    if _OK_RESULT is None:
+        from comfy_kitchen.constraints import ValidationResult
+        _OK_RESULT = ValidationResult.ok()
+    return _OK_RESULT
 
 
 def _log_ck_op(op_name: str) -> None:
     import volta_native
 
-    if volta_native.is_logging():
+    if volta_native._LOG:
         sys.stderr.write(f"[volta_native] comfy_kitchen.volta_sm70.{op_name}\n")
 
 
@@ -94,6 +94,10 @@ def _dequantize_nvfp4(
     return torch.ops.volta_native.dequantize_nvfp4(qx, per_tensor_scale, block_scales, output_type, bool(hi_first))
 
 
+_NVFP4_GEMM_OP = None
+_PARAM_TYPE = torch.nn.Parameter
+
+
 def _scaled_mm_nvfp4(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -105,26 +109,19 @@ def _scaled_mm_nvfp4(
     out_dtype: torch.dtype | None = None,
     alpha: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    if isinstance(a, torch.nn.Parameter):
-        a = a.data
-    if isinstance(b, torch.nn.Parameter):
-        b = b.data
-    if isinstance(tensor_scale_a, torch.nn.Parameter):
-        tensor_scale_a = tensor_scale_a.data
-    if isinstance(tensor_scale_b, torch.nn.Parameter):
-        tensor_scale_b = tensor_scale_b.data
-    if isinstance(block_scale_a, torch.nn.Parameter):
-        block_scale_a = block_scale_a.data
-    if isinstance(block_scale_b, torch.nn.Parameter):
-        block_scale_b = block_scale_b.data
-    if isinstance(bias, torch.nn.Parameter):
+    global _NVFP4_GEMM_OP
+    if _NVFP4_GEMM_OP is None:
+        _NVFP4_GEMM_OP = torch.ops.volta_native.nvfp4_gemm.default
+    if type(bias) is _PARAM_TYPE:
         bias = bias.data
-    if isinstance(alpha, torch.nn.Parameter):
-        alpha = alpha.data
+    if type(tensor_scale_b) is _PARAM_TYPE:
+        tensor_scale_b = tensor_scale_b.data
     if out_dtype is None:
         out_dtype = torch.bfloat16
+    if bias is not None and bias.dim() == 1 and 0 < (b.shape[0] - bias.numel()) < 16:
+        bias = torch.nn.functional.pad(bias, (0, b.shape[0] - bias.numel()))
     _log_ck_op("scaled_mm_nvfp4")
-    return torch.ops.volta_native.nvfp4_gemm(
+    return _NVFP4_GEMM_OP(
         a, b, tensor_scale_a, tensor_scale_b, block_scale_a, block_scale_b,
         bias, out_dtype, alpha, True,
     )
@@ -243,22 +240,58 @@ def install_comfy_kitchen_patches() -> bool:
         bias, a, b = args[0], args[1], args[2]
         beta = kwargs.get("beta", 1)
         alpha = kwargs.get("alpha", 1)
-        if (
-            beta == 1
-            and alpha == 1
-            and isinstance(a, QuantizedTensor)
+        same_sm70_device = (
+            isinstance(a, QuantizedTensor)
             and isinstance(b, QuantizedTensor)
+            and a._qdata.is_cuda
+            and b._qdata.is_cuda
+            and a._qdata.device == b._qdata.device
+            and volta_native.is_enabled()
+            and volta_native.is_sm70_device(a._qdata.device.index)
+        )
+        bias_same_device = True
+        if isinstance(bias, QuantizedTensor):
+            bias_same_device = bias._qdata.is_cuda and (
+                not same_sm70_device or bias._qdata.device == a._qdata.device
+            )
+        elif isinstance(bias, torch.Tensor):
+            bias_same_device = bias.is_cuda and (
+                not same_sm70_device or bias.device == a._qdata.device
+            )
+        if (
+            same_sm70_device
+            and bias_same_device
+            and beta == 1
+            and alpha == 1
             and a._qdata.dim() == 2
             and b._qdata.dim() == 2
             and not getattr(a._params, "transposed", False)
             and getattr(b._params, "transposed", False)
-            and a._qdata.is_cuda
-            and volta_native.is_enabled()
-            and volta_native.is_sm70_device(a._qdata.device.index)
         ):
             a_qdata, scale_a, block_scale_a = TensorCoreNVFP4Layout.get_plain_tensors(a)
             b_qdata, scale_b, block_scale_b = TensorCoreNVFP4Layout.get_plain_tensors(b)
             out_dtype = kwargs.get("out_dtype", a._params.orig_dtype)
+            orig_m = a._params.orig_shape[0]
+            orig_n = b._params.orig_shape[1]
+            pad_n = b_qdata.shape[0]
+
+            fused_bias = None
+            post_bias = None
+            if bias is not None:
+                if (
+                    isinstance(bias, torch.Tensor)
+                    and not isinstance(bias, QuantizedTensor)
+                    and bias.dim() == 1
+                    and bias.dtype in (torch.float32, torch.float16, torch.bfloat16)
+                    and bias.numel() in (orig_n, pad_n)
+                ):
+                    if bias.numel() == pad_n:
+                        fused_bias = bias
+                    else:
+                        fused_bias = torch.nn.functional.pad(bias, (0, pad_n - bias.numel()))
+                else:
+                    post_bias = bias
+
             result = ck.scaled_mm_nvfp4(
                 a_qdata,
                 b_qdata,
@@ -266,16 +299,18 @@ def install_comfy_kitchen_patches() -> bool:
                 tensor_scale_b=scale_b,
                 block_scale_a=block_scale_a,
                 block_scale_b=block_scale_b,
-                bias=bias,
+                bias=fused_bias,
                 out_dtype=out_dtype,
             )
-            return _slice_to_original_shape(result, a._params.orig_shape[0], b._params.orig_shape[1])
+            result = _slice_to_original_shape(result, orig_m, orig_n)
+            if post_bias is not None:
+                if isinstance(post_bias, QuantizedTensor):
+                    post_bias = post_bias.dequantize()
+                result = (result + post_bias).to(result.dtype)
+            return result
         if (
-            isinstance(a, QuantizedTensor)
-            and isinstance(b, QuantizedTensor)
-            and a._qdata.is_cuda
-            and volta_native.is_enabled()
-            and volta_native.is_sm70_device(a._qdata.device.index)
+            same_sm70_device
+            and bias_same_device
             and torch.ops.volta_native.is_strict_mode()
         ):
             raise RuntimeError(

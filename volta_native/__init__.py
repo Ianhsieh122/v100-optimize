@@ -11,6 +11,7 @@ _LOADED_C = False
 _ENABLED = False
 _STRICT = False
 _LOG = False
+_SM70_CACHE: Dict[int, bool] = {}
 
 
 def _ensure_loaded() -> None:
@@ -138,7 +139,22 @@ def reset_stats() -> None:
 
 
 def is_sm70_device(device_idx: int) -> bool:
+    idx = int(device_idx)
+    cached = _SM70_CACHE.get(idx)
+    if cached is not None:
+        return cached
     _ensure_loaded()
     import torch
 
-    return bool(torch.ops.volta_native.is_sm70_device(int(device_idx)))
+    res = bool(torch.ops.volta_native.is_sm70_device(idx))
+    _SM70_CACHE[idx] = res
+    return res
+
+
+def clear_caches() -> None:
+    """Release persistent per-device scratch workspaces and cached scale buffers."""
+    if not _LOADED_C:
+        return
+    import torch
+
+    torch.ops.volta_native.clear_caches()

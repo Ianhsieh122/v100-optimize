@@ -171,6 +171,7 @@ def test_qlora_finetuning_50_steps(v100_device, quant_mode):
     target = (x + (x @ u_lr) @ v_lr).detach()
     opt = torch.optim.AdamW(trainable_params, lr=5e-4)
 
+    volta_native.reset_stats()
     losses: list[float] = []
     with ZeroFallbackGuard(
         expect_bf16_ops=True,
@@ -194,6 +195,10 @@ def test_qlora_finetuning_50_steps(v100_device, quant_mode):
 
             opt.step()
             losses.append(loss.item())
+
+    stats_after = volta_native.get_stats()
+    assert stats_after["fp8_dequant_calls"] == 0, f"Unexpected FP8 full-weight dequant in QLoRA backward: {stats_after}"
+    assert stats_after["nvfp4_dequant_calls"] == 0, f"Unexpected NVFP4 full-weight dequant in QLoRA backward: {stats_after}"
 
     assert losses[-1] < 0.6 * losses[0], (
         f"QLoRA ({quant_mode}) did not converge cleanly: {losses[0]:.5f} -> {losses[-1]:.5f}"
@@ -248,3 +253,63 @@ def test_qlora_finetuning_50_steps(v100_device, quant_mode):
 
     del base_model, opt, x, target
     torch.cuda.empty_cache()
+
+
+def test_nvfp4_lora_padded_out_with_bias(v100_device):
+    """P1 regression: VoltaLoRALinear NVFP4 with out_features % 16 != 0 and bias=True."""
+    torch.cuda.set_device(v100_device)
+    torch.manual_seed(803)
+    lin = nn.Linear(100, 100, bias=True, device=v100_device, dtype=torch.bfloat16)
+    qlin = VoltaLoRALinear.from_linear(lin, quant_mode="nvfp4", rank=8, alpha=8.0)
+
+    x = torch.randn(2, 17, 100, device=v100_device, dtype=torch.bfloat16, requires_grad=True)
+    with ZeroFallbackGuard(expect_nvfp4_ops=True, expect_bf16_ops=True, strict=True):
+        out = qlin(x)
+        out.sum().backward()
+
+    assert out.shape == (2, 17, 100)
+    assert torch.isfinite(out).all()
+    assert x.grad is not None and torch.isfinite(x.grad).all()
+    assert qlin.lora_B.grad is not None and qlin.lora_B.grad.norm().item() > 0.0
+
+    # Compare against dense reference (lora_B starts at zero, so forward == base + bias)
+    with torch.no_grad():
+        ref = lin(x.detach())
+    cos = F.cosine_similarity(out.detach().float().reshape(-1), ref.float().reshape(-1), dim=0).item()
+    assert cos >= 0.96, f"Padded-N NVFP4 LoRA cos={cos:.4f}"
+
+
+def test_lora_without_comfy_kitchen_subprocess(v100_device):
+    """P4 regression: VoltaLoRALinear FP8 & NVFP4 must work on sm_70 when comfy_kitchen is absent."""
+    import subprocess
+    import sys
+
+    script = f"""
+import sys
+import importlib.abc
+
+class BlockComfyKitchen(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path, target=None):
+        if fullname == "comfy_kitchen" or fullname.startswith("comfy_kitchen."):
+            raise ModuleNotFoundError("blocked comfy_kitchen for P4 test")
+        return None
+
+sys.meta_path.insert(0, BlockComfyKitchen())
+
+import torch
+import torch.nn as nn
+from volta_native.lora_utils import VoltaLoRALinear
+
+dev = torch.device("cuda:{v100_device.index}")
+for mode in ("fp8", "nvfp4"):
+    lin = nn.Linear(100, 100, bias=True, device=dev, dtype=torch.bfloat16)
+    qlin = VoltaLoRALinear.from_linear(lin, quant_mode=mode, rank=8, alpha=8.0)
+    x = torch.randn(4, 100, device=dev, dtype=torch.bfloat16, requires_grad=True)
+    y = qlin(x)
+    y.sum().backward()
+    assert y.shape == (4, 100) and torch.isfinite(y).all()
+    assert x.grad is not None and torch.isfinite(x.grad).all()
+print("NO_COMFY_KITCHEN_OK")
+"""
+    out = subprocess.check_output([sys.executable, "-c", script], text=True)
+    assert "NO_COMFY_KITCHEN_OK" in out

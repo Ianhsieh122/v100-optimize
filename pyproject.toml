@@ -13,6 +13,11 @@ dependencies = [
     "torch>=2.6.0",
 ]
 
+[project.optional-dependencies]
+comfy = [
+    "comfy-kitchen",
+]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-v"

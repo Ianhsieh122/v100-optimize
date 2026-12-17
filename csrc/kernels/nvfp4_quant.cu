@@ -204,12 +204,12 @@ __global__ void hadamard_transform_16_kernel(
     int64_t total_blocks
 ) {
     int64_t block_idx = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 4;
-    if (block_idx >= total_blocks) return;
+    const bool valid = block_idx < total_blocks;
 
     int lane16 = threadIdx.x & 15;
-    int64_t idx = block_idx * 16 + lane16;
-    float v = load_as_f32_nv4<DTYPE>(src, idx);
-    if (signs != nullptr) {
+    int64_t idx = valid ? (block_idx * 16 + lane16) : 0;
+    float v = valid ? load_as_f32_nv4<DTYPE>(src, idx) : 0.0f;
+    if (valid && signs != nullptr) {
         v *= signs[lane16];
     }
 
@@ -220,7 +220,9 @@ __global__ void hadamard_transform_16_kernel(
     }
 
     v *= 0.25f;
-    store_from_f32_nv4<DTYPE>(dst, idx, v);
+    if (valid) {
+        store_from_f32_nv4<DTYPE>(dst, idx, v);
+    }
 }
 
 template <int IN_DTYPE, bool HI_FIRST, bool USE_SR>

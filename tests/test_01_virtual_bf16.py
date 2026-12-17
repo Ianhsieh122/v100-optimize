@@ -106,6 +106,61 @@ def test_addmm_and_bmm(v100_device):
     assert cosine_sim(out_bmm, ref_bmm) >= 0.9995
 
 
+@pytest.mark.parametrize("shape", [(256, 256, 128), (512, 3072, 1024), (2048, 4096, 1024)])
+@pytest.mark.parametrize("layout", ["NT", "NN"])
+def test_bf16_fast_path_addmm_and_linear_bias(v100_device, shape, layout):
+    """Verify aligned fast-path BF16 kernels handle 1D/2D/scalar bias and alpha/beta cleanly."""
+    torch.manual_seed(99)
+    M, N, K = shape
+    a = torch.randn(M, K, device=v100_device, dtype=torch.bfloat16)
+    if layout == "NT":
+        b = torch.randn(N, K, device=v100_device, dtype=torch.bfloat16).t()
+    else:
+        b = torch.randn(K, N, device=v100_device, dtype=torch.bfloat16)
+    bias_1d = torch.randn(N, device=v100_device, dtype=torch.bfloat16)
+    bias_2d = torch.randn(M, N, device=v100_device, dtype=torch.bfloat16)
+    bias_scalar = torch.tensor(0.375, device=v100_device, dtype=torch.bfloat16)
+
+    for bias, alpha, beta in [(bias_1d, 1.0, 1.0), (bias_2d, 1.25, 0.75), (bias_scalar, 0.5, 2.0)]:
+        ref = torch.addmm(bias.float(), a.float(), b.float(), beta=beta, alpha=alpha).bfloat16()
+        with ZeroFallbackGuard(expect_bf16_ops=True):
+            out = torch.addmm(bias, a, b, beta=beta, alpha=alpha)
+        assert not torch.isnan(out).any() and not torch.isinf(out).any()
+        cos = cosine_sim(out, ref)
+        assert cos >= 0.9995, f"Fast addmm {layout} {shape} cos={cos}"
+
+    if layout == "NT":
+        w = b.t()
+        ref_lin = F.linear(a.float(), w.float(), bias_1d.float()).bfloat16()
+        with ZeroFallbackGuard(expect_bf16_ops=True):
+            out_lin = F.linear(a, w, bias_1d)
+        assert cosine_sim(out_lin, ref_lin) >= 0.9995
+
+
+def test_bf16_weight_scale_cache_invalidation(v100_device):
+    """Verify BF16 weight-scale cache hits cleanly and invalidates on in-place mutation."""
+    torch.manual_seed(77)
+    a = torch.randn(256, 256, device=v100_device, dtype=torch.bfloat16)
+    w = torch.randn(256, 256, device=v100_device, dtype=torch.bfloat16)
+    # Prime cache (NT)
+    out1 = F.linear(a, w)
+    ref1 = F.linear(a.float(), w.float()).bfloat16()
+    assert cosine_sim(out1, ref1) >= 0.9995
+    # Hit cache
+    out2 = F.linear(a, w)
+    assert torch.equal(out1, out2)
+    # Mutate weight in-place by 1e6 -> must invalidate cached exponent shifts!
+    w.mul_(1e6)
+    out3 = F.linear(a, w)
+    ref3 = F.linear(a.float(), w.float()).bfloat16()
+    assert torch.isfinite(out3).all()
+    assert cosine_sim(out3, ref3) >= 0.9995
+    # Verify clear_caches() is safe
+    volta_native.clear_caches()
+    out4 = F.linear(a, w)
+    assert torch.equal(out3, out4)
+
+
 def test_bf16_autograd_gradcheck(v100_device):
     """Verify forward + dX + dW autograd in BF16 including 1e-18 small gradients."""
     torch.manual_seed(123)

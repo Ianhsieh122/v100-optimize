@@ -236,3 +236,45 @@ def test_dit_4block_flux_wan_e2e(v100_device, layout):
 
         del q_blocks, x_bf16, ref_out_cpu
         torch.cuda.empty_cache()
+
+
+def test_nvfp4_addmm_padded_and_broadcast_bias(v100_device):
+    """P1 regression: NVFP4 addmm & linear with padded N (not % 16) and broadcast biases."""
+    torch.cuda.set_device(v100_device)
+    torch.manual_seed(601)
+    M, K, N = 37, 68, 100  # none divisible by 16
+    x = torch.randn(M, K, device=v100_device, dtype=torch.bfloat16)
+    w = torch.randn(N, K, device=v100_device, dtype=torch.bfloat16)
+    qx = QuantizedTensor.from_float(x, "TensorCoreNVFP4Layout")
+    qw = QuantizedTensor.from_float(w, "TensorCoreNVFP4Layout")
+
+    x_dq = qx.dequantize().float()
+    w_dq = qw.dequantize().float()
+
+    # 1. F.linear with 1D padded-N bias
+    bias_1d = torch.randn(N, device=v100_device, dtype=torch.bfloat16)
+    with ZeroFallbackGuard(expect_nvfp4_ops=True, strict=True):
+        out_lin = F.linear(qx, qw, bias_1d)
+    ref_1d = F.linear(x_dq, w_dq, bias_1d.float())
+    assert out_lin.shape == (M, N)
+    assert cosine_sim(out_lin, ref_1d) >= 0.999
+
+    # 2. torch.addmm with 1D padded-N bias
+    with ZeroFallbackGuard(expect_nvfp4_ops=True, strict=True):
+        out_addmm = torch.addmm(bias_1d, qx, qw.t())
+    assert out_addmm.shape == (M, N)
+    assert cosine_sim(out_addmm, ref_1d) >= 0.999
+
+    # 3. torch.addmm with broadcastable 2D biases ([1, N], [M, 1], scalar)
+    for b_shape in ((1, N), (M, 1), (M, N)):
+        b_bc = torch.randn(*b_shape, device=v100_device, dtype=torch.bfloat16)
+        with ZeroFallbackGuard(expect_nvfp4_ops=True, strict=True):
+            out_bc = torch.addmm(b_bc, qx, qw.t())
+        ref_bc = torch.addmm(b_bc.float(), x_dq, w_dq.t())
+        assert out_bc.shape == (M, N)
+        assert cosine_sim(out_bc, ref_bc) >= 0.999
+
+    # 4. Wrong-device bias must raise RuntimeError cleanly (never crash GPU)
+    bias_cpu = torch.randn(N, device="cpu", dtype=torch.bfloat16)
+    with pytest.raises(RuntimeError):
+        torch.addmm(bias_cpu, qx, qw.t())
